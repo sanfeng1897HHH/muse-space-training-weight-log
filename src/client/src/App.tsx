@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import {
@@ -23,13 +23,29 @@ type Scope = "single" | "total";
 type View = "log" | "history" | "trend";
 
 interface Draft {
+  /** 替代动作名（器械被占时临时换的）；空字符串 = 用原计划动作名。只影响本次记录，不改内置计划。 */
+  customName: string;
   weight: string;
   scope: Scope | null;
   sets: string;
   reps: string;
   note: string;
 }
-const emptyDraft = (): Draft => ({ weight: "", scope: null, sets: "", reps: "", note: "" });
+const emptyDraft = (): Draft => ({
+  customName: "",
+  weight: "",
+  scope: null,
+  sets: "",
+  reps: "",
+  note: "",
+});
+
+/** 本次实际做的动作名：改过名用新名，没改用原计划名 */
+const effectiveName = (ex: Exercise, draft: Draft): string => draft.customName.trim() || ex.name;
+const isRenamed = (ex: Exercise, draft: Draft): boolean => effectiveName(ex, draft) !== ex.name;
+/** 替代动作按新名判断是不是哑铃动作（决定要不要标单只/总重、容量要不要 ×2） */
+const effectiveDumbbell = (ex: Exercise, draft: Draft): boolean =>
+  isRenamed(ex, draft) ? effectiveName(ex, draft).includes("哑铃") : ex.dumbbell;
 
 const WEEKDAY = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
@@ -94,7 +110,7 @@ function draftVolume(ex: Exercise, draft: Draft): VolumeInfo | null {
   return calcVolume({
     weight: weight != null && Number.isFinite(weight) ? weight : null,
     scope: draft.scope,
-    dumbbell: ex.dumbbell,
+    dumbbell: effectiveDumbbell(ex, draft),
     sets: Number.isFinite(sets) ? sets : null,
     reps,
   });
@@ -105,17 +121,51 @@ function entryVolume(e: Entry, planEx: Exercise | undefined): VolumeInfo | null 
   return calcVolume({
     weight: e.weightKg,
     scope: e.weightScope,
-    dumbbell: planEx?.dumbbell ?? e.weightScope != null,
+    // 替代动作按新名判断；标了单只/总重的本身就是哑铃动作
+    dumbbell:
+      e.weightScope != null ||
+      e.exerciseName.includes("哑铃") ||
+      (planEx != null && e.exerciseName === planEx.name && planEx.dumbbell),
     sets: e.setsDone ?? planEx?.sets ?? null,
     reps: parseReps(e.repsDone.trim() ? e.repsDone : (planEx?.reps ?? "")),
   });
 }
 
+/**
+ * 把已保存的动作条目对回计划里的位置：先按原名精确对，剩下的（替代动作，名字不在计划里）
+ * 按顺序对到剩下的计划位置，这样替代动作也能借原位置的计划组次估算容量。
+ * 返回与 entries 等长的数组，元素是对应的计划动作（对不上为 undefined）。
+ */
+function matchToPlan<T extends { exerciseName: string }>(
+  entries: T[],
+  planExercises: Exercise[],
+): (Exercise | undefined)[] {
+  const result: (Exercise | undefined)[] = entries.map(() => undefined);
+  const usedSlots = new Set<number>();
+  entries.forEach((e, i) => {
+    const slot = planExercises.findIndex((x, j) => x.name === e.exerciseName && !usedSlots.has(j));
+    if (slot >= 0) {
+      result[i] = planExercises[slot];
+      usedSlots.add(slot);
+    }
+  });
+  const freeSlots = planExercises.filter((_, j) => !usedSlots.has(j));
+  let k = 0;
+  entries.forEach((e, i) => {
+    if (result[i] == null && k < freeSlots.length) {
+      result[i] = freeSlots[k];
+      k += 1;
+    }
+  });
+  return result;
+}
+
 /** 一次训练的总容量（所有动作容量之和） */
 function sessionVolume(s: Session): number {
   const planDay = dayOf(s.month, s.dayKey);
-  return s.entries.reduce((sum, e) => {
-    const v = entryVolume(e, planDay.exercises.find((x) => x.name === e.exerciseName));
+  const matched = matchToPlan(s.entries, planDay.exercises);
+  return s.entries.reduce((sum, e, i) => {
+    const v = entryVolume(e, matched[i]);
     return sum + (v?.volume ?? 0);
   }, 0);
 }
@@ -199,12 +249,16 @@ export function App() {
     onSuccess: (_res, payload) => {
       invalidate();
       const planDay = dayOf(payload.month, payload.dayKey);
-      const totalVolume = payload.entries.reduce((sum, e) => {
-        const planEx = planDay.exercises.find((x) => x.name === e.exerciseName);
+      const matched = matchToPlan(payload.entries, planDay.exercises);
+      const totalVolume = payload.entries.reduce((sum, e, i) => {
+        const planEx = matched[i];
         const v = calcVolume({
           weight: e.weightKg,
           scope: e.weightScope,
-          dumbbell: planEx?.dumbbell ?? e.weightScope != null,
+          dumbbell:
+            e.weightScope != null ||
+            e.exerciseName.includes("哑铃") ||
+            (planEx != null && e.exerciseName === planEx.name && planEx.dumbbell),
           sets: e.setsDone ?? planEx?.sets ?? null,
           reps: parseReps(e.repsDone.trim() ? e.repsDone : (planEx?.reps ?? "")),
         });
@@ -253,15 +307,20 @@ export function App() {
 
   const startEdit = (s: Session) => {
     const map: Record<string, Draft> = {};
-    for (const e of s.entries) {
-      map[e.exerciseName] = {
+    // 条目对回计划位置：替代动作（名字不在计划里）落回它顶替的那个位置，名字保留为 customName
+    const matched = matchToPlan(s.entries, dayOf(s.month, s.dayKey).exercises);
+    s.entries.forEach((e, i) => {
+      const slot = matched[i];
+      if (!slot) return;
+      map[slot.name] = {
+        customName: e.exerciseName === slot.name ? "" : e.exerciseName,
         weight: e.weightKg != null ? fmtKg(e.weightKg) : "",
         scope: e.weightScope,
         sets: e.setsDone != null ? String(e.setsDone) : "",
         reps: e.repsDone,
         note: e.note,
       };
-    }
+    });
     setDrafts((prev) => ({ ...prev, [`${s.month}-${s.week}-${s.dayKey}`]: map }));
     setMonth(s.month === 2 || s.month === 3 ? s.month : 1);
     setWeek(s.week === 2 || s.week === 3 || s.week === 4 ? s.week : 1);
@@ -305,20 +364,21 @@ export function App() {
     for (const ex of day.exercises) {
       const d = draftOf(ex.name);
       if (!d.weight.trim() && !d.sets.trim() && !d.reps.trim() && !d.note.trim()) continue;
+      const name = effectiveName(ex, d);
       const weight = d.weight.trim() ? Number(d.weight) : null;
       if (weight != null && (!Number.isFinite(weight) || weight < 0)) {
-        setFormError(`「${ex.name}」的重量填个数字，比如 12.5`);
+        setFormError(`「${name}」的重量填个数字，比如 12.5`);
         return;
       }
       const sets = d.sets.trim() ? Number(d.sets) : null;
       if (sets != null && (!Number.isFinite(sets) || sets < 0)) {
-        setFormError(`「${ex.name}」的组数填个数字`);
+        setFormError(`「${name}」的组数填个数字`);
         return;
       }
       entries.push({
-        exerciseName: ex.name,
+        exerciseName: name,
         weightKg: weight,
-        weightScope: ex.dumbbell ? d.scope : null,
+        weightScope: effectiveDumbbell(ex, d) ? d.scope : null,
         setsDone: sets != null ? Math.round(sets) : null,
         repsDone: d.reps.trim(),
         note: d.note.trim(),
@@ -572,13 +632,16 @@ export function App() {
                     </span>
                   </p>
                 </section>
+                <p className="-mt-1 text-sm text-[var(--dim)]">
+                  器械被占排不上？点动作名旁的 ✎，换个替代动作记这一次就行，不影响计划本身。
+                </p>
                 {day.exercises.map((ex, i) => (
                   <ExerciseCard
                     key={ex.name}
                     index={i}
                     ex={ex}
                     draft={draftOf(ex.name)}
-                    last={lastWeighted(sessions, ex.name, editingId)}
+                    last={lastWeighted(sessions, effectiveName(ex, draftOf(ex.name)), editingId)}
                     onChange={(patch) => setDraft(ex.name, patch)}
                   />
                 ))}
@@ -681,20 +744,100 @@ function ExerciseCard({
   const filled = draft.weight.trim() || draft.sets.trim() || draft.reps.trim();
   const vol = draftVolume(ex, draft);
   const timed = parseReps(draft.reps.trim() ? draft.reps : ex.reps) == null;
+  const name = effectiveName(ex, draft);
+  const renamed = isRenamed(ex, draft);
+  const dumbbell = effectiveDumbbell(ex, draft);
+  const bodyweight = renamed ? false : ex.bodyweight;
+  // 改名编辑态：null = 没在编辑；字符串 = 输入框里的草稿名
+  const [nameDraft, setNameDraft] = useState<string | null>(null);
+  const cancelNameRef = useRef(false);
+  const commitName = () => {
+    if (nameDraft == null) return;
+    if (!cancelNameRef.current) {
+      const next = nameDraft.trim();
+      // 清空或改回原名 = 恢复原计划动作
+      onChange({ customName: next && next !== ex.name ? next : "" });
+    }
+    cancelNameRef.current = false;
+    setNameDraft(null);
+  };
   return (
     <section
       className={`rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-4 shadow-[0_2px_14px_rgba(18,64,50,0.05)] ${filled ? "ring-2 ring-[var(--good)]/60" : ""}`}
-      aria-label={ex.name}
+      aria-label={name}
     >
       <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <h3 className="text-lg font-extrabold leading-snug">
-            <span className="num mr-1.5 text-[var(--dim)]">{index + 1}</span>
-            {ex.name}
-          </h3>
+        <div className="min-w-0 flex-1">
+          {nameDraft != null ? (
+            <div className="flex items-center gap-1.5">
+              <span className="num shrink-0 text-lg font-extrabold text-[var(--dim)]">{index + 1}</span>
+              <input
+                {...FIELDS.saveSession.entries.exerciseName}
+                aria-label={`修改动作名称（原计划 ${ex.name}）`}
+                autoFocus
+                value={nameDraft}
+                onChange={(e) => setNameDraft(e.target.value)}
+                onBlur={commitName}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") e.currentTarget.blur();
+                  if (e.key === "Escape") {
+                    cancelNameRef.current = true;
+                    e.currentTarget.blur();
+                  }
+                }}
+                placeholder={ex.name}
+                className="min-h-11 min-w-0 flex-1 rounded-xl bg-[var(--surface2)] px-3 text-lg font-extrabold outline-none focus:ring-2 focus:ring-[var(--accent)]"
+              />
+              <button
+                type="button"
+                // mousedown 先于 blur， preventDefault 避免点按钮时输入框先失焦提交两次
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={commitName}
+                aria-label="确认新动作名"
+                className="min-h-11 shrink-0 rounded-xl bg-[var(--accent)] px-3 font-extrabold text-[var(--on-accent)]"
+              >
+                确定
+              </button>
+            </div>
+          ) : (
+            <h3 className="text-lg font-extrabold leading-snug">
+              <span className="num mr-1.5 text-[var(--dim)]">{index + 1}</span>
+              <button
+                type="button"
+                onClick={() => setNameDraft(name)}
+                aria-label={`修改动作名称：${name}（器械被占时换替代动作）`}
+                className="text-left font-extrabold active:text-[var(--accent)]"
+              >
+                {name}
+                <span aria-hidden="true" className="ml-1.5 text-base font-bold text-[var(--accent)]">
+                  ✎
+                </span>
+              </button>
+              {renamed && (
+                <span className="ml-2 inline-block whitespace-nowrap rounded-full bg-[var(--accent)]/12 px-2 py-0.5 align-middle text-xs font-extrabold text-[var(--accent)]">
+                  替代动作
+                </span>
+              )}
+            </h3>
+          )}
+          {renamed && nameDraft == null && (
+            <p className="mt-1 flex flex-wrap items-center gap-x-2 text-sm text-[var(--dim)]">
+              <span>
+                原计划「{ex.name}」，本次换成这个
+              </span>
+              <button
+                type="button"
+                onClick={() => onChange({ customName: "" })}
+                aria-label={`恢复原计划动作 ${ex.name}`}
+                className="min-h-9 rounded-full bg-[var(--surface2)] px-2.5 font-bold text-[var(--accent)]"
+              >
+                恢复原动作
+              </button>
+            </p>
+          )}
           <p className="mt-0.5 text-sm text-[var(--dim)]">
             计划 <span className="num font-bold text-[var(--text)]">{ex.target}</span>
-            {ex.bodyweight && " · 自重，重量可空"}
+            {bodyweight && " · 自重，重量可空"}
           </p>
           {last && last.entry.weightKg != null ? (
             <button
@@ -721,17 +864,17 @@ function ExerciseCard({
           <div className="flex items-baseline justify-end gap-1">
             <input
               {...FIELDS.saveSession.entries.weightKg}
-              aria-label={`${ex.name} 重量 kg`}
+              aria-label={`${name} 重量 kg`}
               inputMode="decimal"
-              placeholder={ex.bodyweight ? "自重" : "0"}
+              placeholder={bodyweight ? "自重" : "0"}
               value={draft.weight}
               onChange={(e) => onChange({ weight: e.target.value })}
               className="num min-h-16 w-24 rounded-2xl bg-[var(--surface2)] text-center text-3xl font-extrabold text-[var(--accent)] outline-none placeholder:text-lg placeholder:text-[var(--dim)] focus:ring-2 focus:ring-[var(--accent)]"
             />
             <span className="font-bold text-[var(--dim)]">kg</span>
           </div>
-          {ex.dumbbell && (
-            <div className="mt-2 grid grid-cols-2 gap-1 rounded-xl bg-[var(--surface2)] p-1" aria-label={`${ex.name} 重量口径`}>
+          {dumbbell && (
+            <div className="mt-2 grid grid-cols-2 gap-1 rounded-xl bg-[var(--surface2)] p-1" aria-label={`${name} 重量口径`}>
               {(["single", "total"] as Scope[]).map((s) => (
                 <button
                   key={s}
@@ -755,7 +898,7 @@ function ExerciseCard({
           <span className="shrink-0 text-sm font-bold text-[var(--dim)]">组数</span>
           <input
             {...FIELDS.saveSession.entries.setsDone}
-            aria-label={`${ex.name} 实际组数`}
+            aria-label={`${name} 实际组数`}
             inputMode="numeric"
             placeholder={String(ex.sets)}
             value={draft.sets}
@@ -767,7 +910,7 @@ function ExerciseCard({
           <span className="shrink-0 text-sm font-bold text-[var(--dim)]">次数</span>
           <input
             {...FIELDS.saveSession.entries.repsDone}
-            aria-label={`${ex.name} 实际次数`}
+            aria-label={`${name} 实际次数`}
             placeholder={ex.reps}
             value={draft.reps}
             onChange={(e) => onChange({ reps: e.target.value })}
@@ -775,12 +918,12 @@ function ExerciseCard({
           />
         </label>
       </div>
-      <p className="mt-2.5 flex flex-wrap items-baseline justify-between gap-x-3" aria-label={`${ex.name}训练容量`}>
+      <p className="mt-2.5 flex flex-wrap items-baseline justify-between gap-x-3" aria-label={`${name}训练容量`}>
         <span className="text-sm font-bold text-[var(--dim)]">训练容量</span>
         {vol ? (
           <span className="num text-base">
             <span className="text-sm text-[var(--dim)]">
-              {fmtKg(vol.effWeight)}kg{ex.dumbbell && draft.scope === "single" ? "（单只×2）" : ""} × {vol.sets}组 ×{" "}
+              {fmtKg(vol.effWeight)}kg{dumbbell && draft.scope === "single" ? "（单只×2）" : ""} × {vol.sets}组 ×{" "}
               {vol.reps}次 ={" "}
             </span>
             <span className="text-xl font-extrabold text-[var(--accent)]">{fmtVolume(vol.volume)} kg</span>
@@ -789,7 +932,7 @@ function ExerciseCard({
           <span className="text-sm text-[var(--dim)]">
             {timed
               ? `计时动作 ${draft.sets.trim() || ex.sets}组 × ${draft.reps.trim() || ex.reps}，不计容量`
-              : ex.bodyweight && !draft.weight.trim()
+              : bodyweight && !draft.weight.trim()
                 ? `自重 ${draft.sets.trim() || ex.sets}组 × ${draft.reps.trim() || ex.reps}，不计容量`
                 : "填重量后自动计算"}
           </span>
@@ -798,17 +941,17 @@ function ExerciseCard({
       <div className="mt-2 flex gap-2">
         <input
           {...FIELDS.saveSession.entries.note}
-          aria-label={`${ex.name} 感受备注`}
+          aria-label={`${name} 感受备注`}
           placeholder="感受备注（可选）"
           value={draft.note}
           onChange={(e) => onChange({ note: e.target.value })}
           className="min-h-12 min-w-0 flex-1 rounded-2xl bg-[var(--surface2)] px-3 text-base outline-none focus:ring-2 focus:ring-[var(--accent)]"
         />
         <a
-          href={videoUrl(ex.name)}
+          href={videoUrl(name)}
           target="_blank"
           rel="noopener noreferrer"
-          aria-label={`${ex.name}教学视频（抖音搜索）`}
+          aria-label={`${name}教学视频（抖音搜索）`}
           className="flex min-h-12 shrink-0 items-center gap-1 rounded-2xl bg-[var(--accent)]/12 px-3.5 font-extrabold text-[var(--accent)] active:bg-[var(--accent)] active:text-[var(--on-accent)]"
         >
           <span aria-hidden="true">▶</span> 教学视频
@@ -860,6 +1003,7 @@ function History({
     <div className="space-y-3">
       {sessions.map((s) => {
         const d = dayOf(s.month, s.dayKey);
+        const matched = matchToPlan(s.entries, d.exercises);
         const open = expandedId === s.id;
         const weighted = s.entries.filter((e) => e.weightKg != null);
         const totalVolume = sessionVolume(s);
@@ -898,7 +1042,7 @@ function History({
               <div className="mt-3 border-t border-[var(--border)] pt-3">
                 {s.entries.length > 0 && (
                   <ul className="space-y-2">
-                    {s.entries.map((e) => (
+                    {s.entries.map((e, entryIdx) => (
                       <li key={e.id} className="flex items-baseline justify-between gap-3">
                         <button
                           type="button"
@@ -927,7 +1071,7 @@ function History({
                           )}
                           {e.note && <span className="block text-sm font-normal text-[var(--dim)]">{e.note}</span>}
                           {(() => {
-                            const v = entryVolume(e, d.exercises.find((x) => x.name === e.exerciseName));
+                            const v = entryVolume(e, matched[entryIdx]);
                             return v ? (
                               <span className="block text-sm font-bold text-[var(--accent)]">
                                 容量 {fmtVolume(v.volume)} kg
@@ -1007,10 +1151,11 @@ function Trend({
       volume: number | null;
     }[] = [];
     for (const s of [...sessions].reverse()) {
-      const e = s.entries.find((x) => x.exerciseName === name && x.weightKg != null);
+      const entryIdx = s.entries.findIndex((x) => x.exerciseName === name && x.weightKg != null);
+      const e = entryIdx >= 0 ? s.entries[entryIdx] : undefined;
       if (e && e.weightKg != null) {
         const d = parseDate(s.date);
-        const planEx = dayOf(s.month, s.dayKey).exercises.find((x) => x.name === name);
+        const planEx = matchToPlan(s.entries, dayOf(s.month, s.dayKey).exercises)[entryIdx];
         rows.push({
           date: s.date,
           month: s.month,
@@ -1030,7 +1175,7 @@ function Trend({
 
   const groups = useMemo(() => {
     const seen = new Set<string>();
-    return MONTHS.flatMap((m) =>
+    const planGroups = MONTHS.flatMap((m) =>
       m.days
         .filter((p) => p.exercises.length > 0)
         .map((p) => ({
@@ -1044,7 +1189,19 @@ function Trend({
             }),
         })),
     ).filter((g) => g.names.length > 0);
-  }, []);
+    // 替代动作（改名记下的、不在计划里的名字）单独一组，也能看趋势
+    const customNames: string[] = [];
+    for (const s of sessions) {
+      for (const e of s.entries) {
+        if (!seen.has(e.exerciseName) && !customNames.includes(e.exerciseName)) {
+          customNames.push(e.exerciseName);
+        }
+      }
+    }
+    return customNames.length
+      ? [{ label: "替代动作（器械被占时换的）", names: customNames }, ...planGroups]
+      : planGroups;
+  }, [sessions]);
 
   const latest = points[points.length - 1];
   const max = points.length ? Math.max(...points.map((p) => p.weight)) : null;
