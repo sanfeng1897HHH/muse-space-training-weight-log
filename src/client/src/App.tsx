@@ -415,7 +415,7 @@ export function App() {
         )}
         {state.isPending && <p className="py-10 text-center text-[var(--dim)]">加载记录中…</p>}
         {state.error && (
-          <p className="py-10 text-center text-[var(--accent)]">记录加载失败，刷新页面再试试</p>
+          <p className="py-10 text-center text-[var(--danger)]">记录加载失败，刷新页面再试试</p>
         )}
 
         {!state.isPending && view === "log" && (
@@ -527,7 +527,7 @@ export function App() {
             </div>
 
             {dayKey === "wed" ? (
-              <section className="mt-5 rounded-3xl bg-[var(--surface)] p-5">
+              <section className="mt-5 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-[0_2px_14px_rgba(18,64,50,0.05)]">
                 <p className="text-lg font-bold">全身燃脂，不记重量，练完打个卡就行。</p>
                 <div className="mt-4 flex items-center gap-3">
                   <label htmlFor="duration" className="shrink-0 font-bold text-[var(--dim)]">
@@ -555,7 +555,7 @@ export function App() {
             ) : (
               <div className="mt-5 space-y-3">
                 <section
-                  className="flex items-center justify-between gap-3 rounded-3xl bg-[var(--text)] px-5 py-4 text-[var(--bg)]"
+                  className="flex items-center justify-between gap-3 rounded-3xl bg-[var(--accent)] px-5 py-4 text-[var(--on-accent)] shadow-[0_6px_20px_rgba(7,138,114,0.25)]"
                   aria-label="本次训练总容量"
                 >
                   <div>
@@ -594,7 +594,7 @@ export function App() {
             )}
 
             {formError && (
-              <p role="alert" className="mt-4 rounded-xl bg-[var(--accent)]/15 px-4 py-3 font-bold text-[var(--accent)]">
+              <p role="alert" className="mt-4 rounded-xl bg-[var(--danger)]/12 px-4 py-3 font-bold text-[var(--danger)]">
                 {formError}
               </p>
             )}
@@ -683,7 +683,7 @@ function ExerciseCard({
   const timed = parseReps(draft.reps.trim() ? draft.reps : ex.reps) == null;
   return (
     <section
-      className={`rounded-3xl bg-[var(--surface)] p-4 ${filled ? "ring-2 ring-[var(--good)]/60" : ""}`}
+      className={`rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-4 shadow-[0_2px_14px_rgba(18,64,50,0.05)] ${filled ? "ring-2 ring-[var(--good)]/60" : ""}`}
       aria-label={ex.name}
     >
       <div className="flex items-start justify-between gap-3">
@@ -783,7 +783,7 @@ function ExerciseCard({
               {fmtKg(vol.effWeight)}kg{ex.dumbbell && draft.scope === "single" ? "（单只×2）" : ""} × {vol.sets}组 ×{" "}
               {vol.reps}次 ={" "}
             </span>
-            <span className="text-xl font-extrabold text-[var(--good)]">{fmtVolume(vol.volume)} kg</span>
+            <span className="text-xl font-extrabold text-[var(--accent)]">{fmtVolume(vol.volume)} kg</span>
           </span>
         ) : (
           <span className="text-sm text-[var(--dim)]">
@@ -864,7 +864,7 @@ function History({
         const weighted = s.entries.filter((e) => e.weightKg != null);
         const totalVolume = sessionVolume(s);
         return (
-          <section key={s.id} className="rounded-3xl bg-[var(--surface)] p-4">
+          <section key={s.id} className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-4 shadow-[0_2px_14px_rgba(18,64,50,0.05)]">
             <button
               type="button"
               onClick={() => setExpandedId(open ? null : s.id)}
@@ -929,7 +929,7 @@ function History({
                           {(() => {
                             const v = entryVolume(e, d.exercises.find((x) => x.name === e.exerciseName));
                             return v ? (
-                              <span className="block text-sm font-bold text-[var(--good)]">
+                              <span className="block text-sm font-bold text-[var(--accent)]">
                                 容量 {fmtVolume(v.volume)} kg
                               </span>
                             ) : null;
@@ -961,7 +961,7 @@ function History({
                       type="button"
                       disabled={deleting}
                       onClick={() => onDelete(s.id)}
-                      className="min-h-12 flex-1 rounded-xl bg-[var(--accent)] font-extrabold text-[var(--on-accent)] disabled:opacity-50"
+                      className="min-h-12 flex-1 rounded-xl bg-[var(--danger)] font-extrabold text-white disabled:opacity-50"
                     >
                       确认删除？
                     </button>
@@ -1080,28 +1080,28 @@ function Trend({
       ) : (
         <>
           <div className="mt-4 grid grid-cols-3 gap-2 text-center">
-            <div className="rounded-2xl bg-[var(--surface)] p-3">
+            <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3 shadow-[0_2px_14px_rgba(18,64,50,0.05)]">
               <p className="num text-2xl font-extrabold text-[var(--accent)]">
                 {latest ? fmtKg(latest.weight) : "-"}
                 <span className="text-sm">kg</span>
               </p>
               <p className="text-sm text-[var(--dim)]">最近一次</p>
             </div>
-            <div className="rounded-2xl bg-[var(--surface)] p-3">
+            <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3 shadow-[0_2px_14px_rgba(18,64,50,0.05)]">
               <p className="num text-2xl font-extrabold">
                 {max != null ? fmtKg(max) : "-"}
                 <span className="text-sm">kg</span>
               </p>
               <p className="text-sm text-[var(--dim)]">历史最重</p>
             </div>
-            <div className="rounded-2xl bg-[var(--surface)] p-3">
+            <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3 shadow-[0_2px_14px_rgba(18,64,50,0.05)]">
               <p className="num text-2xl font-extrabold">{points.length}</p>
               <p className="text-sm text-[var(--dim)]">记录次数</p>
             </div>
           </div>
 
           {points.length >= 2 ? (
-            <section className="mt-3 rounded-3xl bg-[var(--surface)] p-3 pt-5" aria-label={`${name}重量趋势图`}>
+            <section className="mt-3 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-3 pt-5 shadow-[0_2px_14px_rgba(18,64,50,0.05)]" aria-label={`${name}重量趋势图`}>
               <ResponsiveContainer width="100%" height={230}>
                 <LineChart data={points} margin={{ top: 18, right: 16, bottom: 4, left: -12 }}>
                   <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} />
@@ -1154,7 +1154,7 @@ function Trend({
               )}
             </section>
           ) : (
-            <p className="mt-4 rounded-2xl bg-[var(--surface)] px-4 py-3 text-center text-[var(--dim)]">
+            <p className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-center text-[var(--dim)]">
               再记一次，就能画出重量曲线了。
             </p>
           )}
@@ -1163,7 +1163,7 @@ function Trend({
             {[...points].reverse().map((p, i) => (
               <li
                 key={`${p.date}-${i}`}
-                className="flex items-baseline justify-between gap-3 rounded-2xl bg-[var(--surface)] px-4 py-3"
+                className="flex items-baseline justify-between gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 shadow-[0_2px_14px_rgba(18,64,50,0.05)]"
               >
                 <span className="font-bold">
                   第{p.month}月第{p.week}周
@@ -1182,7 +1182,7 @@ function Trend({
                   )}
                   {p.note && <span className="block text-sm font-normal text-[var(--dim)]">{p.note}</span>}
                   {p.volume != null && (
-                    <span className="block text-sm font-bold text-[var(--good)]">
+                    <span className="block text-sm font-bold text-[var(--accent)]">
                       容量 {fmtVolume(p.volume)} kg
                     </span>
                   )}

@@ -24,15 +24,17 @@
 
 :root {
   color-scheme: light dark;
-  --bg: #ece9e2;
-  --surface: #f7f5ef;
-  --surface2: #e2ded2;
-  --text: #1b1e22;
-  --dim: #6d6a5f;
-  --border: #d5d0c2;
-  --accent: #e64a12;
-  --on-accent: #fff7f2;
-  --good: #1e9e4a;
+  /* 清爽新颖：浅薄荷雾白底 + 湖水青主色 + 青柠绿点缀 + 深墨绿文字 */
+  --bg: #e7f3ec;
+  --surface: #ffffff;
+  --surface2: #e0f0e7;
+  --text: #122b23;
+  --dim: #587064;
+  --border: #cfe3d8;
+  --accent: #078a72;
+  --on-accent: #ffffff;
+  --good: #5c9a06;
+  --danger: #d93a2b;
   --radius: 14px;
   --space-surface: var(--surface);
   --space-surface-alt: var(--surface2);
@@ -43,15 +45,17 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #14171a;
-    --surface: #1e2227;
-    --surface2: #272c33;
-    --text: #f2f0ea;
-    --dim: #9aa0a6;
-    --border: #333a42;
-    --accent: #ff5a1f;
-    --on-accent: #1a0e06;
-    --good: #3ecf6f;
+    /* 深色同步清爽：深青墨底 + 亮湖水青 + 青柠绿 */
+    --bg: #0c1814;
+    --surface: #14231d;
+    --surface2: #1d3028;
+    --text: #e9f6f0;
+    --dim: #96b3a5;
+    --border: #274237;
+    --accent: #2ec4a6;
+    --on-accent: #04231b;
+    --good: #a8d93a;
+    --danger: #ff7a6b;
   }
 }
 
