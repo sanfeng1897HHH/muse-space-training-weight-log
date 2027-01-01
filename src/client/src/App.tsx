@@ -1,0 +1,1023 @@
+import { useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import {
+  CartesianGrid,
+  LabelList,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import type { Actions } from "../../server/src/actions";
+import { api, type ApiResponse } from "./api";
+import { MONTHS, dayOf, monthOf, type DayKey, type Exercise, type MonthNum } from "./plan";
+
+const FIELDS = actionFields<typeof Actions>();
+
+type Session = ApiResponse<typeof api, "getState">["sessions"][number];
+type Entry = Session["entries"][number];
+type Scope = "single" | "total";
+type View = "log" | "history" | "trend";
+
+interface Draft {
+  weight: string;
+  scope: Scope | null;
+  sets: string;
+  reps: string;
+  note: string;
+}
+const emptyDraft = (): Draft => ({ weight: "", scope: null, sets: "", reps: "", note: "" });
+
+const WEEKDAY = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+
+function isoOf(d: Date): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+const todayISO = () => isoOf(new Date());
+
+function parseDate(s: string): Date {
+  const [y = 1970, m = 1, d = 1] = s.split("-").map(Number);
+  return new Date(y, m - 1, d);
+}
+function fmtDate(s: string): string {
+  const d = parseDate(s);
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${WEEKDAY[d.getDay()] ?? ""}`;
+}
+const fmtKg = (n: number) => `${parseFloat(n.toFixed(2))}`;
+const scopeLabel = (s: Scope | null) => (s === "single" ? "单只" : s === "total" ? "总重" : "");
+
+function defaultDay(): DayKey {
+  const map: Record<number, DayKey> = { 1: "mon", 2: "tue", 3: "wed", 4: "thu", 5: "fri" };
+  return map[new Date().getDay()] ?? "mon";
+}
+
+/** 某动作最近一次带重量的记录（sessions 已按日期倒序） */
+function lastWeighted(
+  sessions: Session[],
+  name: string,
+  excludeId: number | null,
+): { entry: Entry; date: string } | null {
+  for (const s of sessions) {
+    if (s.id === excludeId) continue;
+    const e = s.entries.find((x) => x.exerciseName === name && x.weightKg != null);
+    if (e) return { entry: e, date: s.date };
+  }
+  return null;
+}
+
+export function App() {
+  const queryClient = useQueryClient();
+  const state = useQuery({ queryKey: ["state"], queryFn: () => api.getState({}) });
+  const sessions = useMemo(() => state.data?.sessions ?? [], [state.data]);
+
+  const [view, setView] = useState<View>("log");
+  const [month, setMonth] = useState<MonthNum>(1);
+  const [week, setWeek] = useState<1 | 2 | 3 | 4>(1);
+  const [dayKey, setDayKey] = useState<DayKey>(defaultDay);
+  const [date, setDate] = useState(todayISO());
+  const [sessionNote, setSessionNote] = useState("");
+  const [duration, setDuration] = useState("35");
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [drafts, setDrafts] = useState<Record<string, Record<string, Draft>>>({});
+  const [notice, setNotice] = useState("");
+  const [formError, setFormError] = useState("");
+  const [expandedId, setExpandedId] = useState<number | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [trendName, setTrendName] = useState<string>(MONTHS[0]?.days[0]?.exercises[0]?.name ?? "");
+
+  const planMonth = monthOf(month);
+  const day = dayOf(month, dayKey);
+  const draftKey = `${month}-${week}-${dayKey}`;
+  const dayDrafts = drafts[draftKey] ?? {};
+  const draftOf = (name: string): Draft => dayDrafts[name] ?? emptyDraft();
+  const setDraft = (name: string, patch: Partial<Draft>) =>
+    setDrafts((prev) => ({
+      ...prev,
+      [draftKey]: { ...(prev[draftKey] ?? {}), [name]: { ...draftOf(name), ...patch } },
+    }));
+
+  const filledCount = day.exercises.filter((e) => {
+    const d = draftOf(e.name);
+    return d.weight.trim() || d.sets.trim() || d.reps.trim() || d.note.trim();
+  }).length;
+
+  const invalidate = () => queryClient.invalidateQueries({ queryKey: ["state"] });
+
+  const resetForm = (keepKey: string) => {
+    setEditingId(null);
+    setDate(todayISO());
+    setSessionNote("");
+    setDuration("35");
+    setDrafts((prev) => ({ ...prev, [keepKey]: {} }));
+    setFormError("");
+  };
+
+  const save = useMutation({
+    mutationFn: (payload: Parameters<typeof api.saveSession>[0]) => api.saveSession(payload),
+    onSuccess: (_res, payload) => {
+      invalidate();
+      setNotice(
+        payload.dayKey === "wed"
+          ? `已打卡：${fmtDate(payload.date)} 全身燃脂 ${payload.durationMin ?? ""} 分钟`
+          : `已保存 ${fmtDate(payload.date)} 第${payload.month}月第${payload.week}周${dayOf(payload.month, payload.dayKey).label}训练，共 ${payload.entries.length} 个动作`,
+      );
+      resetForm(`${payload.month}-${payload.week}-${payload.dayKey}`);
+    },
+    onError: (err) => setFormError(`保存失败：${err.message}`),
+  });
+
+  const del = useMutation({
+    mutationFn: (id: number) => api.deleteSession({ id }),
+    onSuccess: () => {
+      invalidate();
+      setConfirmDeleteId(null);
+      setNotice("已删除这条记录");
+    },
+    onError: (err) => setNotice(`删除失败：${err.message}`),
+  });
+
+  const switchDay = (key: DayKey) => {
+    if (key === dayKey) return;
+    if (editingId != null) resetForm(draftKey);
+    setDayKey(key);
+    setFormError("");
+  };
+
+  const switchWeek = (w: 1 | 2 | 3 | 4) => {
+    if (w === week) return;
+    if (editingId != null) resetForm(draftKey);
+    setWeek(w);
+    setFormError("");
+  };
+
+  const switchMonth = (m: MonthNum) => {
+    if (m === month) return;
+    if (editingId != null) resetForm(draftKey);
+    setMonth(m);
+    setFormError("");
+  };
+
+  const startEdit = (s: Session) => {
+    const map: Record<string, Draft> = {};
+    for (const e of s.entries) {
+      map[e.exerciseName] = {
+        weight: e.weightKg != null ? fmtKg(e.weightKg) : "",
+        scope: e.weightScope,
+        sets: e.setsDone != null ? String(e.setsDone) : "",
+        reps: e.repsDone,
+        note: e.note,
+      };
+    }
+    setDrafts((prev) => ({ ...prev, [`${s.month}-${s.week}-${s.dayKey}`]: map }));
+    setMonth(s.month === 2 || s.month === 3 ? s.month : 1);
+    setWeek(s.week === 2 || s.week === 3 || s.week === 4 ? s.week : 1);
+    setDayKey(s.dayKey);
+    setDate(s.date);
+    setSessionNote(s.note);
+    setDuration(s.durationMin != null ? String(s.durationMin) : "35");
+    setEditingId(s.id);
+    setFormError("");
+    setNotice("");
+    setView("log");
+    window.scrollTo({ top: 0 });
+  };
+
+  const submit = () => {
+    setFormError("");
+    setNotice("");
+    if (!date) {
+      setFormError("先选一下训练日期");
+      return;
+    }
+    if (dayKey === "wed") {
+      const mins = duration.trim() ? Number(duration) : null;
+      if (mins != null && (!Number.isFinite(mins) || mins < 0)) {
+        setFormError("时长填个数字就行，比如 35");
+        return;
+      }
+      save.mutate({
+        id: editingId,
+        dayKey,
+        month,
+        week,
+        date,
+        note: sessionNote.trim(),
+        durationMin: mins != null ? Math.round(mins) : null,
+        entries: [],
+      });
+      return;
+    }
+    const entries: Parameters<typeof api.saveSession>[0]["entries"] = [];
+    for (const ex of day.exercises) {
+      const d = draftOf(ex.name);
+      if (!d.weight.trim() && !d.sets.trim() && !d.reps.trim() && !d.note.trim()) continue;
+      const weight = d.weight.trim() ? Number(d.weight) : null;
+      if (weight != null && (!Number.isFinite(weight) || weight < 0)) {
+        setFormError(`「${ex.name}」的重量填个数字，比如 12.5`);
+        return;
+      }
+      const sets = d.sets.trim() ? Number(d.sets) : null;
+      if (sets != null && (!Number.isFinite(sets) || sets < 0)) {
+        setFormError(`「${ex.name}」的组数填个数字`);
+        return;
+      }
+      entries.push({
+        exerciseName: ex.name,
+        weightKg: weight,
+        weightScope: ex.dumbbell ? d.scope : null,
+        setsDone: sets != null ? Math.round(sets) : null,
+        repsDone: d.reps.trim(),
+        note: d.note.trim(),
+      });
+    }
+    if (entries.length === 0) {
+      setFormError("至少填一个动作的重量或组次再保存");
+      return;
+    }
+    save.mutate({
+      id: editingId,
+      dayKey,
+      month,
+      week,
+      date,
+      note: sessionNote.trim(),
+      durationMin: null,
+      entries,
+    });
+  };
+
+  // 当前所选 月份+周 的五天完成情况
+  const weekDays = useMemo(
+    () =>
+      monthOf(month).days.map((p) => ({
+        ...p,
+        done: sessions.some((s) => s.month === month && s.week === week && s.dayKey === p.key),
+        isToday: p.key === defaultDay() && [1, 2, 3, 4, 5].includes(new Date().getDay()),
+      })),
+    [sessions, month, week],
+  );
+  const weekDone = weekDays.filter((w) => w.done).length;
+
+  return (
+    <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
+      <header className="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--bg)]/95 pt-safe backdrop-blur">
+        <div className="mx-auto max-w-2xl px-4 pb-3 pt-3">
+          <div className="flex items-end justify-between gap-3">
+            <div>
+              <p className="text-lg font-extrabold tracking-wide">
+                {planMonth.label} · {planMonth.name}
+              </p>
+              <p className="text-sm text-[var(--dim)]">
+                第{month}月第{week}周已练 <span className="num font-bold text-[var(--accent)]">{weekDone}</span>/5 天
+              </p>
+            </div>
+            <div className="flex gap-1.5" aria-label="本月本周训练进度">
+              {weekDays.map((w) => (
+                <div key={w.key} className="flex flex-col items-center gap-1">
+                  <span
+                    className={`flex h-7 w-7 items-center justify-center rounded-full text-xs font-bold ${
+                      w.done
+                        ? "bg-[var(--good)] text-white"
+                        : "bg-[var(--surface2)] text-[var(--dim)]"
+                    } ${w.isToday ? "ring-2 ring-[var(--accent)] ring-offset-1 ring-offset-[var(--bg)]" : ""}`}
+                  >
+                    {w.done ? "✓" : w.label.slice(1)}
+                  </span>
+                  <span className="text-[10px] text-[var(--dim)]">{w.isToday ? "今天" : w.label}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <nav className="mt-3 grid grid-cols-3 gap-1 rounded-2xl bg-[var(--surface2)] p-1" aria-label="视图切换">
+            {(
+              [
+                ["log", "记训练"],
+                ["history", `历史${sessions.length ? ` (${sessions.length})` : ""}`],
+                ["trend", "重量趋势"],
+              ] as [View, string][]
+            ).map(([v, label]) => (
+              <button
+                key={v}
+                type="button"
+                onClick={() => setView(v)}
+                aria-pressed={view === v}
+                className={`min-h-11 rounded-xl text-base font-bold ${
+                  view === v ? "bg-[var(--surface)] text-[var(--text)] shadow" : "text-[var(--dim)]"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </nav>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-2xl px-4 pb-40 pt-4">
+        {notice && (
+          <p role="status" className="mb-4 rounded-xl bg-[var(--good)]/15 px-4 py-3 font-medium text-[var(--good)]">
+            {notice}
+          </p>
+        )}
+        {state.isPending && <p className="py-10 text-center text-[var(--dim)]">加载记录中…</p>}
+        {state.error && (
+          <p className="py-10 text-center text-[var(--accent)]">记录加载失败，刷新页面再试试</p>
+        )}
+
+        {!state.isPending && view === "log" && (
+          <>
+            <div className="mb-2 grid grid-cols-3 gap-1.5" role="tablist" aria-label="训练月份">
+              {MONTHS.map((m) => (
+                <button
+                  key={m.month}
+                  type="button"
+                  role="tab"
+                  aria-selected={month === m.month}
+                  onClick={() => switchMonth(m.month)}
+                  className={`min-h-12 rounded-2xl px-1 py-1.5 text-center ${
+                    month === m.month
+                      ? "bg-[var(--text)] font-extrabold text-[var(--bg)]"
+                      : "bg-[var(--surface)] font-bold text-[var(--dim)]"
+                  }`}
+                >
+                  <span className="block text-base leading-tight">{m.label}</span>
+                  <span className="block text-[11px] font-medium leading-tight opacity-80">{m.name}</span>
+                </button>
+              ))}
+            </div>
+            <div className="mb-2 grid grid-cols-4 gap-1.5" role="tablist" aria-label="第几周">
+              {([1, 2, 3, 4] as const).map((w) => {
+                const doneCount = sessions.filter(
+                  (x) => x.month === month && x.week === w,
+                ).length;
+                return (
+                  <button
+                    key={w}
+                    type="button"
+                    role="tab"
+                    aria-selected={week === w}
+                    onClick={() => switchWeek(w)}
+                    className={`min-h-11 rounded-2xl px-1 py-1.5 text-center ${
+                      week === w
+                        ? "bg-[var(--accent)] font-extrabold text-[var(--on-accent)]"
+                        : "bg-[var(--surface)] font-bold text-[var(--dim)]"
+                    }`}
+                  >
+                    <span className="block text-base leading-tight">第{w}周</span>
+                    <span className="block text-[11px] font-medium leading-tight opacity-80">
+                      {doneCount ? `已记 ${doneCount}/5 天` : "未开始"}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="grid grid-cols-5 gap-1.5" role="tablist" aria-label="训练日">
+              {planMonth.days.map((p) => {
+                const w = weekDays.find((x) => x.key === p.key);
+                return (
+                  <button
+                    key={p.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={dayKey === p.key}
+                    onClick={() => switchDay(p.key)}
+                    className={`relative min-h-14 rounded-2xl px-1 py-2 text-center ${
+                      dayKey === p.key
+                        ? "bg-[var(--accent)] font-extrabold text-[var(--on-accent)]"
+                        : "bg-[var(--surface)] font-bold text-[var(--dim)]"
+                    }`}
+                  >
+                    <span className="block text-base leading-tight">{p.label}</span>
+                    <span className="block text-[11px] font-medium leading-tight opacity-80">
+                      {p.key === "wed" ? "燃脂" : p.title.split(" ")[0]}
+                    </span>
+                    {w?.isToday && (
+                      <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-current opacity-70" aria-label="今天" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="mt-4 flex flex-wrap items-center gap-3">
+              <h2 className="text-xl font-extrabold">
+                第{week}周 {day.label} · {day.title}
+              </h2>
+              {editingId != null && (
+                <span className="rounded-full bg-[var(--accent)]/15 px-2.5 py-1 text-sm font-bold text-[var(--accent)]">
+                  正在编辑旧记录
+                </span>
+              )}
+            </div>
+
+            <div className="mt-3 flex items-center gap-3">
+              <label htmlFor="train-date" className="shrink-0 font-bold text-[var(--dim)]">
+                日期
+              </label>
+              <input
+                id="train-date"
+                type="date"
+                value={date}
+                onChange={(e) => setDate(e.target.value)}
+                className="num min-h-12 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 text-lg"
+              />
+              {date !== todayISO() && editingId == null && (
+                <button
+                  type="button"
+                  onClick={() => setDate(todayISO())}
+                  className="min-h-12 shrink-0 rounded-xl bg-[var(--surface2)] px-3 font-bold"
+                >
+                  回到今天
+                </button>
+              )}
+            </div>
+
+            {dayKey === "wed" ? (
+              <section className="mt-5 rounded-3xl bg-[var(--surface)] p-5">
+                <p className="text-lg font-bold">全身燃脂，不记重量，练完打个卡就行。</p>
+                <div className="mt-4 flex items-center gap-3">
+                  <label htmlFor="duration" className="shrink-0 font-bold text-[var(--dim)]">
+                    时长
+                  </label>
+                  <input
+                    {...FIELDS.saveSession.durationMin}
+                    id="duration"
+                    inputMode="numeric"
+                    value={duration}
+                    onChange={(e) => setDuration(e.target.value)}
+                    className="num min-h-16 w-32 rounded-2xl bg-[var(--surface2)] text-center text-3xl font-bold outline-none focus:ring-2 focus:ring-[var(--accent)]"
+                  />
+                  <span className="text-lg text-[var(--dim)]">分钟</span>
+                </div>
+                <input
+                  {...FIELDS.saveSession.note}
+                  aria-label="燃脂感受备注"
+                  placeholder="感受备注（可选）：比如出汗很多、心率拉满"
+                  value={sessionNote}
+                  onChange={(e) => setSessionNote(e.target.value)}
+                  className="mt-4 min-h-14 w-full rounded-2xl bg-[var(--surface2)] px-4 text-base outline-none focus:ring-2 focus:ring-[var(--accent)]"
+                />
+              </section>
+            ) : (
+              <div className="mt-5 space-y-3">
+                {day.exercises.map((ex, i) => (
+                  <ExerciseCard
+                    key={ex.name}
+                    index={i}
+                    ex={ex}
+                    draft={draftOf(ex.name)}
+                    last={lastWeighted(sessions, ex.name, editingId)}
+                    onChange={(patch) => setDraft(ex.name, patch)}
+                  />
+                ))}
+                <input
+                  {...FIELDS.saveSession.note}
+                  aria-label="整场训练备注"
+                  placeholder="整场备注（可选）：状态、睡眠、哪里酸…"
+                  value={sessionNote}
+                  onChange={(e) => setSessionNote(e.target.value)}
+                  className="min-h-14 w-full rounded-2xl bg-[var(--surface)] px-4 text-base outline-none focus:ring-2 focus:ring-[var(--accent)]"
+                />
+              </div>
+            )}
+
+            {formError && (
+              <p role="alert" className="mt-4 rounded-xl bg-[var(--accent)]/15 px-4 py-3 font-bold text-[var(--accent)]">
+                {formError}
+              </p>
+            )}
+          </>
+        )}
+
+        {!state.isPending && view === "history" && (
+          <History
+            sessions={sessions}
+            expandedId={expandedId}
+            setExpandedId={setExpandedId}
+            confirmDeleteId={confirmDeleteId}
+            setConfirmDeleteId={setConfirmDeleteId}
+            onEdit={startEdit}
+            onDelete={(id) => del.mutate(id)}
+            deleting={del.isPending}
+            onGoLog={() => setView("log")}
+            onTrend={(name) => {
+              setTrendName(name);
+              setView("trend");
+            }}
+          />
+        )}
+
+        {!state.isPending && view === "trend" && (
+          <Trend sessions={sessions} name={trendName} setName={setTrendName} />
+        )}
+      </main>
+
+      {view === "log" && !state.isPending && (
+        <div className="fixed inset-x-0 bottom-0 z-20 border-t border-[var(--border)] bg-[var(--bg)]/95 pb-safe backdrop-blur">
+          <div className="mx-auto flex max-w-2xl items-center gap-3 px-4 py-3">
+            {editingId != null && (
+              <button
+                type="button"
+                onClick={() => resetForm(draftKey)}
+                className="min-h-14 shrink-0 rounded-2xl bg-[var(--surface2)] px-4 font-bold"
+              >
+                取消编辑
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={submit}
+              disabled={save.isPending}
+              className="min-h-14 flex-1 rounded-2xl bg-[var(--accent)] text-lg font-extrabold text-[var(--on-accent)] disabled:opacity-50"
+            >
+              {save.isPending
+                ? "保存中…"
+                : editingId != null
+                  ? "保存修改"
+                  : dayKey === "wed"
+                    ? "打卡完成"
+                    : `保存本次训练${filledCount ? `（已填 ${filledCount}/${day.exercises.length}）` : ""}`}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ExerciseCard({
+  index,
+  ex,
+  draft,
+  last,
+  onChange,
+}: {
+  index: number;
+  ex: Exercise;
+  draft: Draft;
+  last: { entry: Entry; date: string } | null;
+  onChange: (patch: Partial<Draft>) => void;
+}) {
+  const filled = draft.weight.trim() || draft.sets.trim() || draft.reps.trim();
+  return (
+    <section
+      className={`rounded-3xl bg-[var(--surface)] p-4 ${filled ? "ring-2 ring-[var(--good)]/60" : ""}`}
+      aria-label={ex.name}
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="text-lg font-extrabold leading-snug">
+            <span className="num mr-1.5 text-[var(--dim)]">{index + 1}</span>
+            {ex.name}
+          </h3>
+          <p className="mt-0.5 text-sm text-[var(--dim)]">
+            计划 <span className="num font-bold text-[var(--text)]">{ex.target}</span>
+            {ex.bodyweight && " · 自重，重量可空"}
+          </p>
+          {last && last.entry.weightKg != null ? (
+            <button
+              type="button"
+              onClick={() =>
+                onChange({
+                  weight: fmtKg(last.entry.weightKg as number),
+                  scope: last.entry.weightScope ?? draft.scope,
+                })
+              }
+              aria-label={`沿用上次重量 ${fmtKg(last.entry.weightKg)} 公斤`}
+              className="mt-1.5 min-h-9 rounded-full bg-[var(--surface2)] px-3 text-sm font-bold text-[var(--dim)] active:text-[var(--accent)]"
+            >
+              上次 <span className="num text-[var(--accent)]">{fmtKg(last.entry.weightKg)}kg</span>
+              {scopeLabel(last.entry.weightScope) && ` ${scopeLabel(last.entry.weightScope)}`}
+              {` · ${fmtDate(last.date)}`}，点我沿用
+            </button>
+          ) : (
+            <p className="mt-1.5 text-sm text-[var(--dim)]">还没记过这个动作</p>
+          )}
+        </div>
+
+        <div className="shrink-0 text-right">
+          <div className="flex items-baseline justify-end gap-1">
+            <input
+              {...FIELDS.saveSession.entries.weightKg}
+              aria-label={`${ex.name} 重量 kg`}
+              inputMode="decimal"
+              placeholder={ex.bodyweight ? "自重" : "0"}
+              value={draft.weight}
+              onChange={(e) => onChange({ weight: e.target.value })}
+              className="num min-h-16 w-24 rounded-2xl bg-[var(--surface2)] text-center text-3xl font-extrabold text-[var(--accent)] outline-none placeholder:text-lg placeholder:text-[var(--dim)] focus:ring-2 focus:ring-[var(--accent)]"
+            />
+            <span className="font-bold text-[var(--dim)]">kg</span>
+          </div>
+          {ex.dumbbell && (
+            <div className="mt-2 grid grid-cols-2 gap-1 rounded-xl bg-[var(--surface2)] p-1" aria-label={`${ex.name} 重量口径`}>
+              {(["single", "total"] as Scope[]).map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  aria-pressed={draft.scope === s}
+                  onClick={() => onChange({ scope: draft.scope === s ? null : s })}
+                  className={`min-h-9 rounded-lg px-2 text-sm font-bold ${
+                    draft.scope === s ? "bg-[var(--accent)] text-[var(--on-accent)]" : "text-[var(--dim)]"
+                  }`}
+                >
+                  {s === "single" ? "单只" : "总重"}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="mt-3 grid grid-cols-[1fr_1.4fr] gap-2">
+        <label className="flex items-center gap-2 rounded-2xl bg-[var(--surface2)] px-3">
+          <span className="shrink-0 text-sm font-bold text-[var(--dim)]">组数</span>
+          <input
+            {...FIELDS.saveSession.entries.setsDone}
+            aria-label={`${ex.name} 实际组数`}
+            inputMode="numeric"
+            placeholder={String(ex.sets)}
+            value={draft.sets}
+            onChange={(e) => onChange({ sets: e.target.value })}
+            className="num min-h-12 w-full bg-transparent text-center text-xl font-bold outline-none"
+          />
+        </label>
+        <label className="flex items-center gap-2 rounded-2xl bg-[var(--surface2)] px-3">
+          <span className="shrink-0 text-sm font-bold text-[var(--dim)]">次数</span>
+          <input
+            {...FIELDS.saveSession.entries.repsDone}
+            aria-label={`${ex.name} 实际次数`}
+            placeholder={ex.reps}
+            value={draft.reps}
+            onChange={(e) => onChange({ reps: e.target.value })}
+            className="num min-h-12 w-full bg-transparent text-center text-xl font-bold outline-none"
+          />
+        </label>
+      </div>
+      <input
+        {...FIELDS.saveSession.entries.note}
+        aria-label={`${ex.name} 感受备注`}
+        placeholder="感受备注（可选）：轻了/吃力/动作变形…"
+        value={draft.note}
+        onChange={(e) => onChange({ note: e.target.value })}
+        className="mt-2 min-h-12 w-full rounded-2xl bg-[var(--surface2)] px-3 text-base outline-none focus:ring-2 focus:ring-[var(--accent)]"
+      />
+    </section>
+  );
+}
+
+function History({
+  sessions,
+  expandedId,
+  setExpandedId,
+  confirmDeleteId,
+  setConfirmDeleteId,
+  onEdit,
+  onDelete,
+  deleting,
+  onGoLog,
+  onTrend,
+}: {
+  sessions: Session[];
+  expandedId: number | null;
+  setExpandedId: (id: number | null) => void;
+  confirmDeleteId: number | null;
+  setConfirmDeleteId: (id: number | null) => void;
+  onEdit: (s: Session) => void;
+  onDelete: (id: number) => void;
+  deleting: boolean;
+  onGoLog: () => void;
+  onTrend: (name: string) => void;
+}) {
+  if (sessions.length === 0) {
+    return (
+      <div className="py-14 text-center">
+        <p className="text-lg font-bold">还没有训练记录</p>
+        <p className="mt-1 text-[var(--dim)]">练完第一场，把重量记下来，下次就知道该拿多重了。</p>
+        <button
+          type="button"
+          onClick={onGoLog}
+          className="mt-5 min-h-14 rounded-2xl bg-[var(--accent)] px-6 text-lg font-extrabold text-[var(--on-accent)]"
+        >
+          去记第一次训练
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-3">
+      {sessions.map((s) => {
+        const d = dayOf(s.month, s.dayKey);
+        const open = expandedId === s.id;
+        const weighted = s.entries.filter((e) => e.weightKg != null);
+        return (
+          <section key={s.id} className="rounded-3xl bg-[var(--surface)] p-4">
+            <button
+              type="button"
+              onClick={() => setExpandedId(open ? null : s.id)}
+              aria-expanded={open}
+              className="w-full text-left"
+            >
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-lg font-extrabold">
+                  {fmtDate(s.date)}
+                  <span className="ml-2 text-base font-bold text-[var(--accent)]">
+                    第{s.month}月第{s.week}周 {d.label} · {d.title}
+                  </span>
+                </p>
+                <span className="text-[var(--dim)]">{open ? "收起" : "展开"}</span>
+              </div>
+              <p className="mt-1 text-sm text-[var(--dim)]">
+                {s.dayKey === "wed"
+                  ? `全身燃脂${s.durationMin != null ? ` ${s.durationMin} 分钟` : ""}`
+                  : `${s.entries.length} 个动作${
+                      weighted.length
+                        ? ` · ${weighted
+                            .slice(0, 3)
+                            .map((e) => `${e.exerciseName} ${fmtKg(e.weightKg as number)}kg`)
+                            .join("、")}${weighted.length > 3 ? "…" : ""}`
+                        : ""
+                    }`}
+              </p>
+            </button>
+
+            {open && (
+              <div className="mt-3 border-t border-[var(--border)] pt-3">
+                {s.entries.length > 0 && (
+                  <ul className="space-y-2">
+                    {s.entries.map((e) => (
+                      <li key={e.id} className="flex items-baseline justify-between gap-3">
+                        <button
+                          type="button"
+                          onClick={() => onTrend(e.exerciseName)}
+                          aria-label={`看${e.exerciseName}的重量趋势`}
+                          className="min-h-9 text-left font-bold underline decoration-dotted underline-offset-4"
+                        >
+                          {e.exerciseName}
+                        </button>
+                        <span className="num shrink-0 whitespace-nowrap text-right">
+                          {e.weightKg != null && (
+                            <span className="text-lg font-extrabold text-[var(--accent)]">
+                              {fmtKg(e.weightKg)}kg
+                              {scopeLabel(e.weightScope) && (
+                                <span className="ml-1 text-sm font-bold text-[var(--dim)]">
+                                  {scopeLabel(e.weightScope)}
+                                </span>
+                              )}
+                            </span>
+                          )}
+                          {(e.setsDone != null || e.repsDone) && (
+                            <span className="ml-2 font-bold">
+                              {e.setsDone != null ? `${e.setsDone}组` : ""}
+                              {e.repsDone ? ` × ${e.repsDone}` : ""}
+                            </span>
+                          )}
+                          {e.note && <span className="block text-sm font-normal text-[var(--dim)]">{e.note}</span>}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {s.note && <p className="mt-2 text-[var(--dim)]">备注：{s.note}</p>}
+                <div className="mt-4 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onEdit(s)}
+                    className="min-h-12 flex-1 rounded-xl bg-[var(--surface2)] font-extrabold"
+                  >
+                    编辑这条
+                  </button>
+                  {confirmDeleteId === s.id ? (
+                    <button
+                      type="button"
+                      disabled={deleting}
+                      onClick={() => onDelete(s.id)}
+                      className="min-h-12 flex-1 rounded-xl bg-[var(--accent)] font-extrabold text-[var(--on-accent)] disabled:opacity-50"
+                    >
+                      确认删除？
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(s.id)}
+                      className="min-h-12 flex-1 rounded-xl bg-[var(--surface2)] font-bold text-[var(--dim)]"
+                    >
+                      删除
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
+function Trend({
+  sessions,
+  name,
+  setName,
+}: {
+  sessions: Session[];
+  name: string;
+  setName: (n: string) => void;
+}) {
+  const points = useMemo(() => {
+    const rows: {
+      date: string;
+      month: number;
+      week: number;
+      label: string;
+      weight: number;
+      scope: Scope | null;
+      setsDone: number | null;
+      repsDone: string;
+      note: string;
+    }[] = [];
+    for (const s of [...sessions].reverse()) {
+      const e = s.entries.find((x) => x.exerciseName === name && x.weightKg != null);
+      if (e && e.weightKg != null) {
+        const d = parseDate(s.date);
+        rows.push({
+          date: s.date,
+          month: s.month,
+          week: s.week,
+          label: `${d.getMonth() + 1}/${d.getDate()}`,
+          weight: e.weightKg,
+          scope: e.weightScope,
+          setsDone: e.setsDone,
+          repsDone: e.repsDone,
+          note: e.note,
+        });
+      }
+    }
+    return rows;
+  }, [sessions, name]);
+
+  const groups = useMemo(() => {
+    const seen = new Set<string>();
+    return MONTHS.flatMap((m) =>
+      m.days
+        .filter((p) => p.exercises.length > 0)
+        .map((p) => ({
+          label: `${m.label} ${p.label} · ${p.title}`,
+          names: p.exercises
+            .map((e) => e.name)
+            .filter((n) => {
+              if (seen.has(n)) return false;
+              seen.add(n);
+              return true;
+            }),
+        })),
+    ).filter((g) => g.names.length > 0);
+  }, []);
+
+  const latest = points[points.length - 1];
+  const max = points.length ? Math.max(...points.map((p) => p.weight)) : null;
+  const mixedScope = new Set(points.map((p) => p.scope).filter(Boolean)).size > 1;
+
+  return (
+    <div>
+      <label htmlFor="trend-exercise" className="font-bold text-[var(--dim)]">
+        选个动作看重量变化
+      </label>
+      <select
+        id="trend-exercise"
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        className="mt-2 min-h-14 w-full rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 text-lg font-bold"
+      >
+        {groups.map((g) => (
+          <optgroup key={g.label} label={g.label}>
+            {g.names.map((n) => (
+              <option key={n} value={n}>
+                {n}
+              </option>
+            ))}
+          </optgroup>
+        ))}
+      </select>
+      <p className="mt-1.5 text-sm text-[var(--dim)]">跨月同名动作（比如腿举机、面拉）合并成一条曲线看。</p>
+
+      {points.length === 0 ? (
+        <p className="py-12 text-center text-[var(--dim)]">
+          「{name}」还没记过重量，记上一次这里就有数据了。
+        </p>
+      ) : (
+        <>
+          <div className="mt-4 grid grid-cols-3 gap-2 text-center">
+            <div className="rounded-2xl bg-[var(--surface)] p-3">
+              <p className="num text-2xl font-extrabold text-[var(--accent)]">
+                {latest ? fmtKg(latest.weight) : "-"}
+                <span className="text-sm">kg</span>
+              </p>
+              <p className="text-sm text-[var(--dim)]">最近一次</p>
+            </div>
+            <div className="rounded-2xl bg-[var(--surface)] p-3">
+              <p className="num text-2xl font-extrabold">
+                {max != null ? fmtKg(max) : "-"}
+                <span className="text-sm">kg</span>
+              </p>
+              <p className="text-sm text-[var(--dim)]">历史最重</p>
+            </div>
+            <div className="rounded-2xl bg-[var(--surface)] p-3">
+              <p className="num text-2xl font-extrabold">{points.length}</p>
+              <p className="text-sm text-[var(--dim)]">记录次数</p>
+            </div>
+          </div>
+
+          {points.length >= 2 ? (
+            <section className="mt-3 rounded-3xl bg-[var(--surface)] p-3 pt-5" aria-label={`${name}重量趋势图`}>
+              <ResponsiveContainer width="100%" height={230}>
+                <LineChart data={points} margin={{ top: 18, right: 16, bottom: 4, left: -12 }}>
+                  <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} />
+                  <XAxis dataKey="label" tick={{ fill: "var(--dim)", fontSize: 12 }} axisLine={false} tickLine={false} />
+                  <YAxis
+                    domain={[
+                      (dataMin: number) => Math.max(0, Math.floor(dataMin - 2)),
+                      (dataMax: number) => Math.ceil(dataMax + 2),
+                    ]}
+                    tick={{ fill: "var(--dim)", fontSize: 12 }}
+                    axisLine={false}
+                    tickLine={false}
+                    unit="kg"
+                  />
+                  <Tooltip
+                    formatter={(value) => [`${fmtKg(Number(value))} kg`, "重量"]}
+                    labelFormatter={(_label, payload) => {
+                      const row = payload?.[0]?.payload as { date?: string } | undefined;
+                      return row?.date ? fmtDate(row.date) : "";
+                    }}
+                    contentStyle={{
+                      background: "var(--surface2)",
+                      border: "1px solid var(--border)",
+                      borderRadius: 12,
+                      color: "var(--text)",
+                    }}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="weight"
+                    stroke="var(--accent)"
+                    strokeWidth={3}
+                    dot={{ r: 5, fill: "var(--accent)" }}
+                    activeDot={{ r: 7 }}
+                    isAnimationActive={false}
+                  >
+                    <LabelList
+                      dataKey="weight"
+                      position="top"
+                      formatter={(v: unknown) => fmtKg(Number(v))}
+                      style={{ fill: "var(--text)", fontWeight: 800, fontSize: 13 }}
+                    />
+                  </Line>
+                </LineChart>
+              </ResponsiveContainer>
+              {mixedScope && (
+                <p className="px-2 pb-2 text-sm text-[var(--dim)]">
+                  注意：历史里混有「单只」和「总重」两种记法，曲线仅供参考。
+                </p>
+              )}
+            </section>
+          ) : (
+            <p className="mt-4 rounded-2xl bg-[var(--surface)] px-4 py-3 text-center text-[var(--dim)]">
+              再记一次，就能画出重量曲线了。
+            </p>
+          )}
+
+          <ul className="mt-3 space-y-2">
+            {[...points].reverse().map((p, i) => (
+              <li
+                key={`${p.date}-${i}`}
+                className="flex items-baseline justify-between gap-3 rounded-2xl bg-[var(--surface)] px-4 py-3"
+              >
+                <span className="font-bold">
+                  第{p.month}月第{p.week}周
+                  <span className="ml-2 text-sm font-medium text-[var(--dim)]">{fmtDate(p.date)}</span>
+                </span>
+                <span className="num shrink-0 whitespace-nowrap text-right">
+                  <span className="text-xl font-extrabold text-[var(--accent)]">{fmtKg(p.weight)}kg</span>
+                  {scopeLabel(p.scope) && (
+                    <span className="ml-1 text-sm font-bold text-[var(--dim)]">{scopeLabel(p.scope)}</span>
+                  )}
+                  {(p.setsDone != null || p.repsDone) && (
+                    <span className="ml-2 font-bold">
+                      {p.setsDone != null ? `${p.setsDone}组` : ""}
+                      {p.repsDone ? ` × ${p.repsDone}` : ""}
+                    </span>
+                  )}
+                  {p.note && <span className="block text-sm font-normal text-[var(--dim)]">{p.note}</span>}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </div>
+  );
+}

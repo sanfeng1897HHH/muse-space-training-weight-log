@@ -1,0 +1,8 @@
+{
+  "description": "三个月健身计划的训练重量记录：每月第1-4周，周一/二/四/五力量、周三燃脂打卡，记录每个动作重量，含历史与逐周趋势。",
+  "entry": "client/dist/index.html",
+  "name": "训练重量记录",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "xun-lian-zhong-liang-ji-lu"
+}

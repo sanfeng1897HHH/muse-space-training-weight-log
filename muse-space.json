@@ -1,0 +1,15 @@
+{
+  "spec": "1",
+  "name": "训练重量记录",
+  "version": "1.0.0",
+  "category": "健康",
+  "tags": [
+    "健身",
+    "训练记录",
+    "力量训练"
+  ],
+  "summary": "按月/周/训练日记录每个动作的重量，看力量一点点涨。",
+  "requiredApps": [],
+  "cover": "screenshots/01.png",
+  "sources": []
+}
