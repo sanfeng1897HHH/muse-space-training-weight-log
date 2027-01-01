@@ -49,6 +49,79 @@ function fmtDate(s: string): string {
 }
 const fmtKg = (n: number) => `${parseFloat(n.toFixed(2))}`;
 const scopeLabel = (s: Scope | null) => (s === "single" ? "单只" : s === "total" ? "总重" : "");
+const fmtVolume = (n: number) => Math.round(n).toLocaleString("zh-CN");
+
+/** 解析次数文本：12→12，10/腿、12/侧→双侧合计 20/24，12+12→24；30s 等计时动作返回 null（不计容量） */
+function parseReps(s: string): number | null {
+  const t = s.trim();
+  if (!t) return null;
+  if (/\d\s*(s|秒)/i.test(t)) return null;
+  const nums = t.match(/\d+(?:\.\d+)?/g)?.map(Number) ?? [];
+  const first = nums[0];
+  if (first == null || first <= 0) return null;
+  if (t.includes("+")) return nums.reduce((a, b) => a + b, 0);
+  if (/\/\s*(腿|侧)/.test(t)) return first * 2;
+  return first;
+}
+
+interface VolumeInfo {
+  volume: number; // kg
+  effWeight: number; // 实际总重量（单只哑铃已 ×2）
+  sets: number;
+  reps: number;
+}
+
+/** 训练容量 = 重量 × 组数 × 次数；哑铃标「单只」时按双只总重（×2）计算 */
+function calcVolume(opts: {
+  weight: number | null;
+  scope: Scope | null;
+  dumbbell: boolean;
+  sets: number | null;
+  reps: number | null;
+}): VolumeInfo | null {
+  const { weight, scope, dumbbell, sets, reps } = opts;
+  if (weight == null || !(weight > 0) || sets == null || !(sets > 0) || reps == null || !(reps > 0))
+    return null;
+  const effWeight = dumbbell && scope === "single" ? weight * 2 : weight;
+  return { volume: effWeight * sets * reps, effWeight, sets, reps };
+}
+
+/** 填写中的动作容量：组数/次数没填时先按计划组次估算，填了以实际为准 */
+function draftVolume(ex: Exercise, draft: Draft): VolumeInfo | null {
+  const weight = draft.weight.trim() ? Number(draft.weight) : null;
+  const sets = draft.sets.trim() ? Number(draft.sets) : ex.sets;
+  const reps = parseReps(draft.reps.trim() ? draft.reps : ex.reps);
+  return calcVolume({
+    weight: weight != null && Number.isFinite(weight) ? weight : null,
+    scope: draft.scope,
+    dumbbell: ex.dumbbell,
+    sets: Number.isFinite(sets) ? sets : null,
+    reps,
+  });
+}
+
+/** 已保存记录里单个动作的容量：组数/次数没记时按该月计划组次估算 */
+function entryVolume(e: Entry, planEx: Exercise | undefined): VolumeInfo | null {
+  return calcVolume({
+    weight: e.weightKg,
+    scope: e.weightScope,
+    dumbbell: planEx?.dumbbell ?? e.weightScope != null,
+    sets: e.setsDone ?? planEx?.sets ?? null,
+    reps: parseReps(e.repsDone.trim() ? e.repsDone : (planEx?.reps ?? "")),
+  });
+}
+
+/** 一次训练的总容量（所有动作容量之和） */
+function sessionVolume(s: Session): number {
+  const planDay = dayOf(s.month, s.dayKey);
+  return s.entries.reduce((sum, e) => {
+    const v = entryVolume(e, planDay.exercises.find((x) => x.name === e.exerciseName));
+    return sum + (v?.volume ?? 0);
+  }, 0);
+}
+
+const videoUrl = (name: string) =>
+  `https://www.douyin.com/search/${encodeURIComponent(`${name} 教学`)}`;
 
 function defaultDay(): DayKey {
   const map: Record<number, DayKey> = { 1: "mon", 2: "tue", 3: "wed", 4: "thu", 5: "fri" };
@@ -105,6 +178,11 @@ export function App() {
     return d.weight.trim() || d.sets.trim() || d.reps.trim() || d.note.trim();
   }).length;
 
+  // 当天训练总容量：所有动作容量之和，随输入实时更新
+  const dayVolumes = day.exercises.map((e) => draftVolume(e, draftOf(e.name)));
+  const dayTotalVolume = dayVolumes.reduce((sum, v) => sum + (v?.volume ?? 0), 0);
+  const dayVolumeCount = dayVolumes.filter((v) => v != null).length;
+
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["state"] });
 
   const resetForm = (keepKey: string) => {
@@ -120,10 +198,22 @@ export function App() {
     mutationFn: (payload: Parameters<typeof api.saveSession>[0]) => api.saveSession(payload),
     onSuccess: (_res, payload) => {
       invalidate();
+      const planDay = dayOf(payload.month, payload.dayKey);
+      const totalVolume = payload.entries.reduce((sum, e) => {
+        const planEx = planDay.exercises.find((x) => x.name === e.exerciseName);
+        const v = calcVolume({
+          weight: e.weightKg,
+          scope: e.weightScope,
+          dumbbell: planEx?.dumbbell ?? e.weightScope != null,
+          sets: e.setsDone ?? planEx?.sets ?? null,
+          reps: parseReps(e.repsDone.trim() ? e.repsDone : (planEx?.reps ?? "")),
+        });
+        return sum + (v?.volume ?? 0);
+      }, 0);
       setNotice(
         payload.dayKey === "wed"
           ? `已打卡：${fmtDate(payload.date)} 全身燃脂 ${payload.durationMin ?? ""} 分钟`
-          : `已保存 ${fmtDate(payload.date)} 第${payload.month}月第${payload.week}周${dayOf(payload.month, payload.dayKey).label}训练，共 ${payload.entries.length} 个动作`,
+          : `已保存 ${fmtDate(payload.date)} 第${payload.month}月第${payload.week}周${planDay.label}训练，共 ${payload.entries.length} 个动作${totalVolume > 0 ? `，训练总容量 ${fmtVolume(totalVolume)} kg` : ""}`,
       );
       resetForm(`${payload.month}-${payload.week}-${payload.dayKey}`);
     },
@@ -464,6 +554,24 @@ export function App() {
               </section>
             ) : (
               <div className="mt-5 space-y-3">
+                <section
+                  className="flex items-center justify-between gap-3 rounded-3xl bg-[var(--text)] px-5 py-4 text-[var(--bg)]"
+                  aria-label="本次训练总容量"
+                >
+                  <div>
+                    <p className="text-sm font-bold opacity-70">训练总容量</p>
+                    <p className="text-xs opacity-60">重量×组数×次数 · 单只哑铃按双只计</p>
+                  </div>
+                  <p className="num shrink-0 text-right text-3xl font-extrabold">
+                    {dayTotalVolume > 0 ? fmtVolume(dayTotalVolume) : "—"}
+                    <span className="ml-1 text-base font-bold opacity-70">kg</span>
+                    <span className="block text-xs font-medium opacity-60">
+                      {dayVolumeCount > 0
+                        ? `已计入 ${dayVolumeCount}/${day.exercises.length} 个动作`
+                        : "填重量后自动计算"}
+                    </span>
+                  </p>
+                </section>
                 {day.exercises.map((ex, i) => (
                   <ExerciseCard
                     key={ex.name}
@@ -518,6 +626,14 @@ export function App() {
 
       {view === "log" && !state.isPending && (
         <div className="fixed inset-x-0 bottom-0 z-20 border-t border-[var(--border)] bg-[var(--bg)]/95 pb-safe backdrop-blur">
+          {dayKey !== "wed" && (
+            <div className="mx-auto flex max-w-2xl items-baseline justify-between px-4 pt-2.5 text-sm">
+              <span className="font-bold text-[var(--dim)]">训练总容量</span>
+              <span className="num text-lg font-extrabold text-[var(--accent)]">
+                {dayTotalVolume > 0 ? `${fmtVolume(dayTotalVolume)} kg` : "— kg"}
+              </span>
+            </div>
+          )}
           <div className="mx-auto flex max-w-2xl items-center gap-3 px-4 py-3">
             {editingId != null && (
               <button
@@ -563,6 +679,8 @@ function ExerciseCard({
   onChange: (patch: Partial<Draft>) => void;
 }) {
   const filled = draft.weight.trim() || draft.sets.trim() || draft.reps.trim();
+  const vol = draftVolume(ex, draft);
+  const timed = parseReps(draft.reps.trim() ? draft.reps : ex.reps) == null;
   return (
     <section
       className={`rounded-3xl bg-[var(--surface)] p-4 ${filled ? "ring-2 ring-[var(--good)]/60" : ""}`}
@@ -657,14 +775,45 @@ function ExerciseCard({
           />
         </label>
       </div>
-      <input
-        {...FIELDS.saveSession.entries.note}
-        aria-label={`${ex.name} 感受备注`}
-        placeholder="感受备注（可选）：轻了/吃力/动作变形…"
-        value={draft.note}
-        onChange={(e) => onChange({ note: e.target.value })}
-        className="mt-2 min-h-12 w-full rounded-2xl bg-[var(--surface2)] px-3 text-base outline-none focus:ring-2 focus:ring-[var(--accent)]"
-      />
+      <p className="mt-2.5 flex flex-wrap items-baseline justify-between gap-x-3" aria-label={`${ex.name}训练容量`}>
+        <span className="text-sm font-bold text-[var(--dim)]">训练容量</span>
+        {vol ? (
+          <span className="num text-base">
+            <span className="text-sm text-[var(--dim)]">
+              {fmtKg(vol.effWeight)}kg{ex.dumbbell && draft.scope === "single" ? "（单只×2）" : ""} × {vol.sets}组 ×{" "}
+              {vol.reps}次 ={" "}
+            </span>
+            <span className="text-xl font-extrabold text-[var(--good)]">{fmtVolume(vol.volume)} kg</span>
+          </span>
+        ) : (
+          <span className="text-sm text-[var(--dim)]">
+            {timed
+              ? `计时动作 ${draft.sets.trim() || ex.sets}组 × ${draft.reps.trim() || ex.reps}，不计容量`
+              : ex.bodyweight && !draft.weight.trim()
+                ? `自重 ${draft.sets.trim() || ex.sets}组 × ${draft.reps.trim() || ex.reps}，不计容量`
+                : "填重量后自动计算"}
+          </span>
+        )}
+      </p>
+      <div className="mt-2 flex gap-2">
+        <input
+          {...FIELDS.saveSession.entries.note}
+          aria-label={`${ex.name} 感受备注`}
+          placeholder="感受备注（可选）"
+          value={draft.note}
+          onChange={(e) => onChange({ note: e.target.value })}
+          className="min-h-12 min-w-0 flex-1 rounded-2xl bg-[var(--surface2)] px-3 text-base outline-none focus:ring-2 focus:ring-[var(--accent)]"
+        />
+        <a
+          href={videoUrl(ex.name)}
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={`${ex.name}教学视频（抖音搜索）`}
+          className="flex min-h-12 shrink-0 items-center gap-1 rounded-2xl bg-[var(--accent)]/12 px-3.5 font-extrabold text-[var(--accent)] active:bg-[var(--accent)] active:text-[var(--on-accent)]"
+        >
+          <span aria-hidden="true">▶</span> 教学视频
+        </a>
+      </div>
     </section>
   );
 }
@@ -713,6 +862,7 @@ function History({
         const d = dayOf(s.month, s.dayKey);
         const open = expandedId === s.id;
         const weighted = s.entries.filter((e) => e.weightKg != null);
+        const totalVolume = sessionVolume(s);
         return (
           <section key={s.id} className="rounded-3xl bg-[var(--surface)] p-4">
             <button
@@ -740,7 +890,7 @@ function History({
                             .map((e) => `${e.exerciseName} ${fmtKg(e.weightKg as number)}kg`)
                             .join("、")}${weighted.length > 3 ? "…" : ""}`
                         : ""
-                    }`}
+                    }${totalVolume > 0 ? ` · 总容量 ${fmtVolume(totalVolume)} kg` : ""}`}
               </p>
             </button>
 
@@ -776,10 +926,26 @@ function History({
                             </span>
                           )}
                           {e.note && <span className="block text-sm font-normal text-[var(--dim)]">{e.note}</span>}
+                          {(() => {
+                            const v = entryVolume(e, d.exercises.find((x) => x.name === e.exerciseName));
+                            return v ? (
+                              <span className="block text-sm font-bold text-[var(--good)]">
+                                容量 {fmtVolume(v.volume)} kg
+                              </span>
+                            ) : null;
+                          })()}
                         </span>
                       </li>
                     ))}
                   </ul>
+                )}
+                {totalVolume > 0 && (
+                  <p className="mt-3 flex items-baseline justify-between rounded-2xl bg-[var(--surface2)] px-4 py-3">
+                    <span className="font-bold text-[var(--dim)]">训练总容量</span>
+                    <span className="num text-xl font-extrabold text-[var(--accent)]">
+                      {fmtVolume(totalVolume)} kg
+                    </span>
+                  </p>
                 )}
                 {s.note && <p className="mt-2 text-[var(--dim)]">备注：{s.note}</p>}
                 <div className="mt-4 flex gap-2">
@@ -838,11 +1004,13 @@ function Trend({
       setsDone: number | null;
       repsDone: string;
       note: string;
+      volume: number | null;
     }[] = [];
     for (const s of [...sessions].reverse()) {
       const e = s.entries.find((x) => x.exerciseName === name && x.weightKg != null);
       if (e && e.weightKg != null) {
         const d = parseDate(s.date);
+        const planEx = dayOf(s.month, s.dayKey).exercises.find((x) => x.name === name);
         rows.push({
           date: s.date,
           month: s.month,
@@ -853,6 +1021,7 @@ function Trend({
           setsDone: e.setsDone,
           repsDone: e.repsDone,
           note: e.note,
+          volume: entryVolume(e, planEx)?.volume ?? null,
         });
       }
     }
@@ -1012,6 +1181,11 @@ function Trend({
                     </span>
                   )}
                   {p.note && <span className="block text-sm font-normal text-[var(--dim)]">{p.note}</span>}
+                  {p.volume != null && (
+                    <span className="block text-sm font-bold text-[var(--good)]">
+                      容量 {fmtVolume(p.volume)} kg
+                    </span>
+                  )}
                 </span>
               </li>
             ))}
