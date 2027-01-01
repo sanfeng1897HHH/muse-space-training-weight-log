@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import {
@@ -210,7 +210,8 @@ export function App() {
   const [formError, setFormError] = useState("");
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
-  const [trendName, setTrendName] = useState<string>(MONTHS[0]?.days[0]?.exercises[0]?.name ?? "");
+  // 从历史点某个动作时，趋势页滚到那张卡；平时为空，趋势页从顶部看起
+  const [trendName, setTrendName] = useState<string>("");
 
   const planMonth = monthOf(month);
   const day = dayOf(month, dayKey);
@@ -454,7 +455,10 @@ export function App() {
               <button
                 key={v}
                 type="button"
-                onClick={() => setView(v)}
+                onClick={() => {
+                  if (v === "trend") setTrendName("");
+                  setView(v);
+                }}
                 aria-pressed={view === v}
                 className={`min-h-11 rounded-xl text-base font-bold ${
                   view === v ? "bg-[var(--surface)] text-[var(--text)] shadow" : "text-[var(--dim)]"
@@ -683,7 +687,7 @@ export function App() {
         )}
 
         {!state.isPending && view === "trend" && (
-          <Trend sessions={sessions} name={trendName} setName={setTrendName} />
+          <Trend sessions={sessions} focusName={trendName} />
         )}
       </main>
 
@@ -1128,35 +1132,53 @@ function History({
   );
 }
 
-function Trend({
-  sessions,
-  name,
-  setName,
-}: {
-  sessions: Session[];
-  name: string;
-  setName: (n: string) => void;
-}) {
-  const points = useMemo(() => {
-    const rows: {
-      date: string;
-      month: number;
-      week: number;
-      label: string;
-      weight: number;
-      scope: Scope | null;
-      setsDone: number | null;
-      repsDone: string;
-      note: string;
-      volume: number | null;
-    }[] = [];
+type TrendCategoryKey = "chest" | "shoulder" | "back" | "legs" | "arms" | "core" | "other";
+
+const TREND_CATEGORIES: { key: TrendCategoryKey; label: string; color: string; hint: string }[] = [
+  { key: "chest", label: "胸", color: "#d9532b", hint: "卧推 · 推胸" },
+  { key: "shoulder", label: "肩", color: "#c07f02", hint: "肩推 · 侧平举 · 面拉" },
+  { key: "back", label: "背", color: "#078a72", hint: "划船 · 高位下拉 · 引体" },
+  { key: "legs", label: "腿", color: "#2f6fd0", hint: "深蹲 · 硬拉 · 腿举" },
+  { key: "arms", label: "手臂", color: "#7c4dff", hint: "弯举 · 下压 · 臂屈伸" },
+  { key: "core", label: "核心", color: "#5c9a06", hint: "支撑 · 举腿 · 卷腹" },
+  { key: "other", label: "其他", color: "#6b7f76", hint: "替代动作等" },
+];
+
+/** 按动作名归到部位大类；替代动作（改名记的）也按名字里的关键词归类，认不出的进「其他」 */
+function categoryOf(name: string): TrendCategoryKey {
+  // 顺序要紧：先认具体的（平板支撑≠平板卧推、腿弯举≠弯举），再认通用关键词
+  if (/平板支撑|侧平板|鸟狗|死虫|举腿|抬腿|龙旗|卷腹|健腹轮|核心/.test(name)) return "core";
+  if (/肩推|推肩|侧平举|前平举|面拉|俯身.*飞鸟|反向飞鸟|耸肩/.test(name)) return "shoulder";
+  if (/卧推|推胸|夹胸|胸推|俯卧撑|飞鸟/.test(name)) return "chest";
+  if (/划船|高位下拉|引体|下拉|T杠/.test(name)) return "back";
+  if (/深蹲|腿|硬拉|臀|弓箭步|提踵|倒蹬|分腿|髋/.test(name)) return "legs";
+  if (/弯举|绳索下压|臂屈伸|三头|二头/.test(name)) return "arms";
+  return "other";
+}
+
+interface TrendPoint {
+  date: string;
+  month: number;
+  week: number;
+  label: string;
+  weight: number;
+  scope: Scope | null;
+  setsDone: number | null;
+  repsDone: string;
+  note: string;
+  volume: number | null;
+}
+
+function Trend({ sessions, focusName }: { sessions: Session[]; focusName: string }) {
+  const { categories, totalWithData, totalPoints } = useMemo(() => {
+    // 每个动作的全部重量记录（按日期升序）；跨月同名动作合并成一条线
+    const byName = new Map<string, TrendPoint[]>();
     for (const s of [...sessions].reverse()) {
-      const entryIdx = s.entries.findIndex((x) => x.exerciseName === name && x.weightKg != null);
-      const e = entryIdx >= 0 ? s.entries[entryIdx] : undefined;
-      if (e && e.weightKg != null) {
+      const matched = matchToPlan(s.entries, dayOf(s.month, s.dayKey).exercises);
+      s.entries.forEach((e, i) => {
+        if (e.weightKg == null) return;
         const d = parseDate(s.date);
-        const planEx = matchToPlan(s.entries, dayOf(s.month, s.dayKey).exercises)[entryIdx];
-        rows.push({
+        const point: TrendPoint = {
           date: s.date,
           month: s.month,
           week: s.week,
@@ -1166,189 +1188,353 @@ function Trend({
           setsDone: e.setsDone,
           repsDone: e.repsDone,
           note: e.note,
-          volume: entryVolume(e, planEx)?.volume ?? null,
-        });
+          volume: entryVolume(e, matched[i])?.volume ?? null,
+        };
+        const list = byName.get(e.exerciseName);
+        if (list) list.push(point);
+        else byName.set(e.exerciseName, [point]);
+      });
+    }
+    // 全部动作：计划里出现过的（去重、按计划顺序）+ 替代动作等计划外的名字
+    const planNames: string[] = [];
+    const bodyweightNames = new Set<string>();
+    for (const m of MONTHS) {
+      for (const p of m.days) {
+        for (const e of p.exercises) {
+          if (!planNames.includes(e.name)) planNames.push(e.name);
+          if (e.bodyweight) bodyweightNames.add(e.name);
+        }
       }
     }
-    return rows;
-  }, [sessions, name]);
-
-  const groups = useMemo(() => {
-    const seen = new Set<string>();
-    const planGroups = MONTHS.flatMap((m) =>
-      m.days
-        .filter((p) => p.exercises.length > 0)
-        .map((p) => ({
-          label: `${m.label} ${p.label} · ${p.title}`,
-          names: p.exercises
-            .map((e) => e.name)
-            .filter((n) => {
-              if (seen.has(n)) return false;
-              seen.add(n);
-              return true;
-            }),
-        })),
-    ).filter((g) => g.names.length > 0);
-    // 替代动作（改名记下的、不在计划里的名字）单独一组，也能看趋势
-    const customNames: string[] = [];
+    const customNames = [...byName.keys()].filter((n) => !planNames.includes(n));
+    // 没记过重量的替代动作也要露面
     for (const s of sessions) {
       for (const e of s.entries) {
-        if (!seen.has(e.exerciseName) && !customNames.includes(e.exerciseName)) {
+        if (!planNames.includes(e.exerciseName) && !customNames.includes(e.exerciseName)) {
           customNames.push(e.exerciseName);
         }
       }
     }
-    return customNames.length
-      ? [{ label: "替代动作（器械被占时换的）", names: customNames }, ...planGroups]
-      : planGroups;
+    const allNames = [...planNames, ...customNames];
+    const cats = TREND_CATEGORIES.map((cat) => {
+      const names = allNames.filter((n) => categoryOf(n) === cat.key);
+      const withData = names
+        .filter((n) => (byName.get(n)?.length ?? 0) > 0)
+        .map((n) => ({ name: n, points: byName.get(n) ?? [] }))
+        .sort((a, b) => {
+          const la = a.points[a.points.length - 1]?.date ?? "";
+          const lb = b.points[b.points.length - 1]?.date ?? "";
+          return lb.localeCompare(la);
+        });
+      const without = names
+        .filter((n) => (byName.get(n)?.length ?? 0) === 0)
+        .map((n) => ({ name: n, bodyweight: bodyweightNames.has(n) }));
+      return { ...cat, withData, without };
+    }).filter((c) => c.withData.length > 0 || c.without.length > 0);
+    return {
+      categories: cats,
+      totalWithData: cats.reduce((sum, c) => sum + c.withData.length, 0),
+      totalPoints: [...byName.values()].reduce((sum, list) => sum + list.length, 0),
+    };
   }, [sessions]);
 
-  const latest = points[points.length - 1];
-  const max = points.length ? Math.max(...points.map((p) => p.weight)) : null;
-  const mixedScope = new Set(points.map((p) => p.scope).filter(Boolean)).size > 1;
+  // 从历史里点某个动作跳过来时，滚到它那张卡并高亮
+  useEffect(() => {
+    if (!focusName) return;
+    const t = window.setTimeout(() => {
+      document
+        .getElementById(`trend-ex-${focusName}`)
+        ?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 60);
+    return () => window.clearTimeout(t);
+  }, [focusName]);
+
+  const jumpTo = (key: TrendCategoryKey) => {
+    document
+      .getElementById(`trend-cat-${key}`)
+      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
 
   return (
     <div>
-      <label htmlFor="trend-exercise" className="font-bold text-[var(--dim)]">
-        选个动作看重量变化
-      </label>
-      <select
-        id="trend-exercise"
-        value={name}
-        onChange={(e) => setName(e.target.value)}
-        className="mt-2 min-h-14 w-full rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 text-lg font-bold"
-      >
-        {groups.map((g) => (
-          <optgroup key={g.label} label={g.label}>
-            {g.names.map((n) => (
-              <option key={n} value={n}>
-                {n}
-              </option>
-            ))}
-          </optgroup>
-        ))}
-      </select>
-      <p className="mt-1.5 text-sm text-[var(--dim)]">跨月同名动作（比如腿举机、面拉）合并成一条曲线看。</p>
+      <p className="text-base font-bold">
+        不用选动作：按部位分好类，每个动作一条折线，往下滑一次看完。
+      </p>
+      <p className="mt-1 text-sm text-[var(--dim)]">
+        {totalWithData > 0
+          ? `已记录 ${totalWithData} 个动作 · 共 ${totalPoints} 次重量记录。跨月同名动作合并成一条线。`
+          : "还没记过重量。先去记一次训练，这里就会按胸、肩、背、腿长出折线。"}
+      </p>
 
-      {points.length === 0 ? (
-        <p className="py-12 text-center text-[var(--dim)]">
-          「{name}」还没记过重量，记上一次这里就有数据了。
-        </p>
-      ) : (
-        <>
-          <div className="mt-4 grid grid-cols-3 gap-2 text-center">
-            <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3 shadow-[0_2px_14px_rgba(18,64,50,0.05)]">
-              <p className="num text-2xl font-extrabold text-[var(--accent)]">
-                {latest ? fmtKg(latest.weight) : "-"}
-                <span className="text-sm">kg</span>
-              </p>
-              <p className="text-sm text-[var(--dim)]">最近一次</p>
-            </div>
-            <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3 shadow-[0_2px_14px_rgba(18,64,50,0.05)]">
-              <p className="num text-2xl font-extrabold">
-                {max != null ? fmtKg(max) : "-"}
-                <span className="text-sm">kg</span>
-              </p>
-              <p className="text-sm text-[var(--dim)]">历史最重</p>
-            </div>
-            <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3 shadow-[0_2px_14px_rgba(18,64,50,0.05)]">
-              <p className="num text-2xl font-extrabold">{points.length}</p>
-              <p className="text-sm text-[var(--dim)]">记录次数</p>
-            </div>
+      <div className="mt-3 flex flex-wrap gap-1.5" aria-label="跳到部位">
+        {categories.map((c) => (
+          <button
+            key={c.key}
+            type="button"
+            onClick={() => jumpTo(c.key)}
+            aria-label={`跳到${c.label}类（${c.withData.length} 个动作有记录）`}
+            className="min-h-11 rounded-full bg-[var(--surface)] px-3.5 font-extrabold shadow-[0_2px_10px_rgba(18,64,50,0.06)]"
+          >
+            <span
+              aria-hidden="true"
+              className="mr-1.5 inline-block h-2.5 w-2.5 rounded-full align-middle"
+              style={{ background: c.color }}
+            />
+            {c.label}
+            <span className="num ml-1 text-sm font-bold text-[var(--dim)]">
+              {c.withData.length}/{c.withData.length + c.without.length}
+            </span>
+          </button>
+        ))}
+      </div>
+
+      {categories.map((cat) => (
+        <section
+          key={cat.key}
+          id={`trend-cat-${cat.key}`}
+          className="mt-7 scroll-mt-40"
+          aria-label={`${cat.label}类动作趋势`}
+        >
+          <div className="flex flex-wrap items-baseline gap-x-2.5">
+            <h2 className="text-2xl font-extrabold" style={{ color: cat.color }}>
+              {cat.label}
+            </h2>
+            <span className="text-sm font-bold text-[var(--dim)]">{cat.hint}</span>
+            <span className="num ml-auto text-sm font-bold text-[var(--dim)]">
+              {cat.withData.length} 个动作有记录
+            </span>
           </div>
 
-          {points.length >= 2 ? (
-            <section className="mt-3 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-3 pt-5 shadow-[0_2px_14px_rgba(18,64,50,0.05)]" aria-label={`${name}重量趋势图`}>
-              <ResponsiveContainer width="100%" height={230}>
-                <LineChart data={points} margin={{ top: 18, right: 16, bottom: 4, left: -12 }}>
-                  <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} />
-                  <XAxis dataKey="label" tick={{ fill: "var(--dim)", fontSize: 12 }} axisLine={false} tickLine={false} />
-                  <YAxis
-                    domain={[
-                      (dataMin: number) => Math.max(0, Math.floor(dataMin - 2)),
-                      (dataMax: number) => Math.ceil(dataMax + 2),
-                    ]}
-                    tick={{ fill: "var(--dim)", fontSize: 12 }}
-                    axisLine={false}
-                    tickLine={false}
-                    unit="kg"
-                  />
-                  <Tooltip
-                    formatter={(value) => [`${fmtKg(Number(value))} kg`, "重量"]}
-                    labelFormatter={(_label, payload) => {
-                      const row = payload?.[0]?.payload as { date?: string } | undefined;
-                      return row?.date ? fmtDate(row.date) : "";
-                    }}
-                    contentStyle={{
-                      background: "var(--surface2)",
-                      border: "1px solid var(--border)",
-                      borderRadius: 12,
-                      color: "var(--text)",
-                    }}
-                  />
-                  <Line
-                    type="monotone"
-                    dataKey="weight"
-                    stroke="var(--accent)"
-                    strokeWidth={3}
-                    dot={{ r: 5, fill: "var(--accent)" }}
-                    activeDot={{ r: 7 }}
-                    isAnimationActive={false}
-                  >
-                    <LabelList
-                      dataKey="weight"
-                      position="top"
-                      formatter={(v: unknown) => fmtKg(Number(v))}
-                      style={{ fill: "var(--text)", fontWeight: 800, fontSize: 13 }}
-                    />
-                  </Line>
-                </LineChart>
-              </ResponsiveContainer>
-              {mixedScope && (
-                <p className="px-2 pb-2 text-sm text-[var(--dim)]">
-                  注意：历史里混有「单只」和「总重」两种记法，曲线仅供参考。
-                </p>
-              )}
-            </section>
-          ) : (
-            <p className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-center text-[var(--dim)]">
-              再记一次，就能画出重量曲线了。
+          {cat.withData.length === 0 ? (
+            <p className="mt-2.5 rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-[var(--dim)]">
+              这个部位还没记过重量，记上一次，下面这些动作就会出现折线。
             </p>
+          ) : (
+            <div className="mt-3 space-y-3">
+              {cat.withData.map(({ name, points }) => (
+                <TrendCard
+                  key={name}
+                  name={name}
+                  points={points}
+                  color={cat.color}
+                  focused={name === focusName}
+                />
+              ))}
+            </div>
           )}
 
-          <ul className="mt-3 space-y-2">
-            {[...points].reverse().map((p, i) => (
-              <li
-                key={`${p.date}-${i}`}
-                className="flex items-baseline justify-between gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 shadow-[0_2px_14px_rgba(18,64,50,0.05)]"
-              >
-                <span className="font-bold">
-                  第{p.month}月第{p.week}周
-                  <span className="ml-2 text-sm font-medium text-[var(--dim)]">{fmtDate(p.date)}</span>
-                </span>
-                <span className="num shrink-0 whitespace-nowrap text-right">
-                  <span className="text-xl font-extrabold text-[var(--accent)]">{fmtKg(p.weight)}kg</span>
-                  {scopeLabel(p.scope) && (
-                    <span className="ml-1 text-sm font-bold text-[var(--dim)]">{scopeLabel(p.scope)}</span>
-                  )}
-                  {(p.setsDone != null || p.repsDone) && (
-                    <span className="ml-2 font-bold">
-                      {p.setsDone != null ? `${p.setsDone}组` : ""}
-                      {p.repsDone ? ` × ${p.repsDone}` : ""}
+          {cat.without.length > 0 && (
+            <div className="mt-3">
+              <p className="text-sm font-bold text-[var(--dim)]">
+                {cat.label}类还没记重量的动作
+              </p>
+              <ul className="mt-1.5 grid grid-cols-2 gap-1.5">
+                {cat.without.map(({ name, bodyweight }) => (
+                  <li
+                    key={name}
+                    id={`trend-ex-${name}`}
+                    className={`rounded-xl bg-[var(--surface2)] px-3 py-2 text-sm font-bold text-[var(--dim)] ${
+                      name === focusName ? "ring-2 ring-[var(--accent)]" : ""
+                    }`}
+                  >
+                    {name}
+                    <span className="block text-xs font-medium opacity-80">
+                      {bodyweight ? "自重动作，负重了再记" : "还没记录"}
                     </span>
-                  )}
-                  {p.note && <span className="block text-sm font-normal text-[var(--dim)]">{p.note}</span>}
-                  {p.volume != null && (
-                    <span className="block text-sm font-bold text-[var(--accent)]">
-                      容量 {fmtVolume(p.volume)} kg
-                    </span>
-                  )}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </section>
+      ))}
     </div>
+  );
+}
+
+function TrendCard({
+  name,
+  points,
+  color,
+  focused,
+}: {
+  name: string;
+  points: TrendPoint[];
+  color: string;
+  focused: boolean;
+}) {
+  const first = points[0];
+  const latest = points[points.length - 1];
+  const max = Math.max(...points.map((p) => p.weight));
+  const diff = first && latest ? latest.weight - first.weight : 0;
+  const mixedScope = new Set(points.map((p) => p.scope).filter(Boolean)).size > 1;
+  const showLabels = points.length <= 10;
+
+  return (
+    <section
+      id={`trend-ex-${name}`}
+      aria-label={`${name}重量趋势`}
+      className={`rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-4 shadow-[0_2px_14px_rgba(18,64,50,0.05)] ${
+        focused ? "ring-2 ring-[var(--accent)]" : ""
+      }`}
+    >
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+        <h3 className="text-lg font-extrabold">{name}</h3>
+        {latest && (
+          <span className="num text-2xl font-extrabold" style={{ color }}>
+            {fmtKg(latest.weight)}
+            <span className="ml-0.5 text-sm font-bold">kg</span>
+            {scopeLabel(latest.scope) && (
+              <span className="ml-1 text-sm font-bold text-[var(--dim)]">
+                {scopeLabel(latest.scope)}
+              </span>
+            )}
+          </span>
+        )}
+        <span className="ml-auto text-right text-sm font-bold text-[var(--dim)]">
+          {points.length >= 2 && first && latest ? (
+            <>
+              首次 {fmtKg(first.weight)}kg → 最近 {fmtKg(latest.weight)}kg
+              <span
+                className="num ml-1.5 font-extrabold"
+                style={{ color: diff > 0 ? "var(--good)" : undefined }}
+              >
+                {diff > 0 ? `↑ +${fmtKg(diff)}` : diff < 0 ? `↓ ${fmtKg(diff)}` : "持平"}
+              </span>
+              <span className="block text-xs font-medium">
+                历史最重 {fmtKg(max)}kg · 共 {points.length} 次
+              </span>
+            </>
+          ) : (
+            <>只记了 1 次，再记一次就能连成线</>
+          )}
+        </span>
+      </div>
+
+      {points.length >= 2 ? (
+        <div className="mt-1">
+          <ResponsiveContainer width="100%" height={150}>
+            <LineChart data={points} margin={{ top: 18, right: 14, bottom: 0, left: 0 }}>
+              <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} />
+              <XAxis
+                dataKey="label"
+                tick={{ fill: "var(--dim)", fontSize: 12 }}
+                axisLine={false}
+                tickLine={false}
+                interval="preserveStartEnd"
+                minTickGap={28}
+              />
+              <YAxis
+                width={42}
+                domain={[
+                  (dataMin: number) => Math.max(0, Math.floor(dataMin - 2)),
+                  (dataMax: number) => Math.ceil(dataMax + 2),
+                ]}
+                tick={{ fill: "var(--dim)", fontSize: 12 }}
+                axisLine={false}
+                tickLine={false}
+                unit="kg"
+              />
+              <Tooltip
+                formatter={(value) => [`${fmtKg(Number(value))} kg`, "重量"]}
+                labelFormatter={(_label, payload) => {
+                  const row = payload?.[0]?.payload as { date?: string } | undefined;
+                  return row?.date ? fmtDate(row.date) : "";
+                }}
+                contentStyle={{
+                  background: "var(--surface2)",
+                  border: "1px solid var(--border)",
+                  borderRadius: 12,
+                  color: "var(--text)",
+                }}
+              />
+              <Line
+                type="monotone"
+                dataKey="weight"
+                stroke={color}
+                strokeWidth={3}
+                dot={{ r: 4.5, fill: color }}
+                activeDot={{ r: 6.5 }}
+                isAnimationActive={false}
+              >
+                {showLabels && (
+                  <LabelList
+                    dataKey="weight"
+                    position="top"
+                    formatter={(v: unknown) => fmtKg(Number(v))}
+                    style={{ fill: "var(--text)", fontWeight: 800, fontSize: 12 }}
+                  />
+                )}
+              </Line>
+            </LineChart>
+          </ResponsiveContainer>
+        </div>
+      ) : (
+        latest && (
+          <p className="num mt-2 rounded-2xl bg-[var(--surface2)] px-4 py-3 font-bold">
+            {fmtDate(latest.date)} · {fmtKg(latest.weight)}kg
+            {scopeLabel(latest.scope) && ` ${scopeLabel(latest.scope)}`}
+            {(latest.setsDone != null || latest.repsDone) &&
+              ` · ${latest.setsDone != null ? `${latest.setsDone}组` : ""}${
+                latest.repsDone ? ` × ${latest.repsDone}` : ""
+              }`}
+          </p>
+        )
+      )}
+
+      {mixedScope && (
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          注意：历史里混有「单只」和「总重」两种记法，这条线仅供参考。
+        </p>
+      )}
+
+      <details className="mt-2">
+        <summary
+          className="min-h-9 cursor-pointer py-1 text-sm font-bold text-[var(--dim)]"
+          aria-label={`${name}每次记录明细`}
+        >
+          每次记录明细（{points.length} 次）
+        </summary>
+        <ul className="mt-1 space-y-1.5">
+          {[...points].reverse().map((p, i) => (
+            <li
+              key={`${p.date}-${i}`}
+              className="flex flex-wrap items-baseline justify-between gap-x-3 rounded-xl bg-[var(--surface2)] px-3 py-2"
+            >
+              <span className="font-bold">
+                第{p.month}月第{p.week}周
+                <span className="ml-2 text-sm font-medium text-[var(--dim)]">
+                  {fmtDate(p.date)}
+                </span>
+              </span>
+              <span className="num whitespace-nowrap text-right">
+                <span className="text-lg font-extrabold" style={{ color }}>
+                  {fmtKg(p.weight)}kg
+                </span>
+                {scopeLabel(p.scope) && (
+                  <span className="ml-1 text-sm font-bold text-[var(--dim)]">
+                    {scopeLabel(p.scope)}
+                  </span>
+                )}
+                {(p.setsDone != null || p.repsDone) && (
+                  <span className="ml-2 font-bold">
+                    {p.setsDone != null ? `${p.setsDone}组` : ""}
+                    {p.repsDone ? ` × ${p.repsDone}` : ""}
+                  </span>
+                )}
+                {p.volume != null && (
+                  <span className="ml-2 text-sm font-bold text-[var(--dim)]">
+                    容量 {fmtVolume(p.volume)}kg
+                  </span>
+                )}
+                {p.note && (
+                  <span className="block text-sm font-normal text-[var(--dim)]">{p.note}</span>
+                )}
+              </span>
+            </li>
+          ))}
+        </ul>
+      </details>
+    </section>
   );
 }
